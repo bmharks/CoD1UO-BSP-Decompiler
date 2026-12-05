@@ -268,6 +268,15 @@ int initialise_settings(Settings &settings, const char *filename)
 
         ////////////////
 
+        lua_getglobal(lua_state, "game_path");
+        if (lua_isstring(lua_state, -1))
+        {
+            settings.game_path = lua_tostring(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        ////////////////
+
     }
     lua_close(lua_state);
     return 0;

@@ -34,6 +34,8 @@ struct Settings
 
     bool layer_split;
 
+    std::string game_path; // folder with the game's .pk3 files (texture sizes)
+
     Settings() :
         pause(false),
 

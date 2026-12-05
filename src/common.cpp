@@ -195,7 +195,24 @@ std::string map_texture_name(const char *texture, const Settings &settings, bool
     return texture;
 }
 
-void write_brush(FILE *output, Position position1, Position position2, Position position3, const char *texture, const Settings &settings, unsigned int contents)
+// texture parameters need more precision than points: a scale error shifts the texture across a large face
+static std::string format_parameter(double value)
+{
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "%.6f", value);
+    std::string text(buffer);
+    while (text[text.size() - 1] == '0')
+    {
+        text.erase(text.size() - 1);
+    }
+    if (text[text.size() - 1] == '.')
+    {
+        text.erase(text.size() - 1);
+    }
+    return (text == "-0") ? "0" : text;
+}
+
+void write_brush(FILE *output, Position position1, Position position2, Position position3, const char *texture, const Settings &settings, unsigned int contents, const double *texture_parameters)
 {
     bool is_tool = false;
     if (tool_texture(texture, settings.map_version))
@@ -229,11 +246,15 @@ void write_brush(FILE *output, Position position1, Position position2, Position 
     {
         // the original content flags: detail brushes do not split the BSP tree, and some
         // structural brushes are not solid, which keeps the number of vis clusters down
-        fprintf(output, " ( %s %s %s ) ( %s %s %s ) ( %s %s %s ) %s 0 0 0 1 1 %u 0 0 0\n",
+        static const double no_parameters[5] = { 0.0, 0.0, 0.0, 1.0, 1.0 };
+        const double *t = texture_parameters ? texture_parameters : no_parameters;
+        fprintf(output, " ( %s %s %s ) ( %s %s %s ) ( %s %s %s ) %s %s %s %s %s %s %u 0 0 0\n",
             p[0].c_str(), p[1].c_str(), p[2].c_str(),
             p[3].c_str(), p[4].c_str(), p[5].c_str(),
             p[6].c_str(), p[7].c_str(), p[8].c_str(),
             name.c_str(),
+            format_parameter(t[0]).c_str(), format_parameter(t[1]).c_str(), format_parameter(t[2]).c_str(),
+            format_parameter(t[3]).c_str(), format_parameter(t[4]).c_str(),
             contents
         );
     }

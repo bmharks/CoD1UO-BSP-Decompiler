@@ -22,3 +22,6 @@ caulk_tool_brushes = 0	-- makes all tool brushes caulk
 caulk_triangles = 0		-- makes all triangles caulk (except tool textures)
 
 layer_split = 1
+
+game_path = ""			-- folder with the game's .pk3 files (e.g. "C:/Program Files/Call of Duty/main");
+						-- needed to recover the texture alignment of brush faces (CoD1)

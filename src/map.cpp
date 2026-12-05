@@ -3,6 +3,7 @@
 #include "math.hpp"
 #include "common.hpp"
 #include "cod.hpp"
+#include "texture_sizes.hpp"
 
 #include <set>
 #include <vector>
@@ -24,8 +25,8 @@ namespace
     const double FACE_EPSILON = 0.25;     // tolerance used when matching triangles to brush faces (draw vertices are rounded)
     const double SNAP_EPSILON = 0.01;     // brush points closer than this to an integer are snapped
     const unsigned int MAX_PATCH_SIZE = 16;    // max. rows / columns of a decompiled terrain patch (the original maps use up to 15)
-    const unsigned int MIN_GRID_QUADS = 4;
-    const unsigned int CONTENTS_NONCOLLIDING = 4; // patch contents flag: no collision surface     // smaller quad grids are written as strips (fewer patches overall)
+    const unsigned int MIN_GRID_QUADS = 4;     // smaller quad grids are written as strips (fewer patches overall)
+    const unsigned int CONTENTS_NONCOLLIDING = 4; // patch contents flag: drawn, but no collision surface
 
     typedef std::vector<Vector> Winding;
 
@@ -226,7 +227,7 @@ namespace
     // Computes the faces of a brush: a side is a face if its plane clipped by all other planes
     // leaves an area. The other sides are bevels added by the compiler (for collision) or
     // duplicates; they must not be written. Returns the number of removed sides.
-    unsigned int brush_faces(const std::vector<BrushPlane> &planes, std::vector<Position> &points, std::vector<unsigned int> &materials)
+    unsigned int brush_faces(const std::vector<BrushPlane> &planes, std::vector<Position> &points, std::vector<unsigned int> &materials, std::vector<Winding> *windings = NULL)
     {
         // drop duplicate planes (the axial bounds may be repeated in the plane list)
         std::vector<bool> keep(planes.size(), true);
@@ -297,6 +298,10 @@ namespace
             points.push_back(face[1]);
             points.push_back(face[2]);
             materials.push_back(planes[i].material_id);
+            if (windings)
+            {
+                windings->push_back(winding);
+            }
         }
         return dropped;
     }
@@ -797,6 +802,598 @@ namespace
 
     const double CollisionLookup::CELL = 256.0;
     const double CollisionLookup::DISTANCE = 1.0;
+
+    ////////////////////////////////////////////////////////////////
+    // Brush face texture alignment (CoD1)
+    ////////////////////////////////////////////////////////////////
+    //
+    // q3map projects the texture of a brush face like Quake 3: the base axes (u, v) are picked by
+    // the face normal, rotated, divided by the scale, and s = (dot(p, u') + shift x) / width,
+    // t = (dot(p, v') + shift y) / height, width and height being the image size. The compiler
+    // adds whole numbers to s and t per surface. The draw triangles of a face keep s and t, so
+    // three of their vertices give the parameters back, if the image size is known.
+
+    // q3map's base axes: normal, u, v
+    const double TEXTURE_BASE_AXES[6][3][3] = {
+        { { 0, 0, 1 }, { 1, 0, 0 }, { 0, -1, 0 } },  // floor
+        { { 0, 0, -1 }, { 1, 0, 0 }, { 0, -1, 0 } }, // ceiling
+        { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, -1 } },  // west wall
+        { { -1, 0, 0 }, { 0, 1, 0 }, { 0, 0, -1 } }, // east wall
+        { { 0, 1, 0 }, { 1, 0, 0 }, { 0, 0, -1 } },  // south wall
+        { { 0, -1, 0 }, { 1, 0, 0 }, { 0, 0, -1 } }  // north wall
+    };
+
+    const double TEXTURE_SHEAR_EPSILON = 0.01; // the projection has no shear; larger means not a brush face mapping
+    const double TEXTURE_INLIER_TEXELS = 2.0;  // triangles predicted this well by the chosen mapping are part of it
+
+    // the base axes q3map picks for a face normal: u along component sv, v along component tv
+    struct TextureAxes
+    {
+        int sv, tv;
+        double u_sign, v_sign;
+
+        TextureAxes(const Normal &normal)
+        {
+            int best = 0;
+            double best_dot = -1e9;
+            for (int i = 0; i < 6; i++)
+            {
+                double d = normal.x * TEXTURE_BASE_AXES[i][0][0] + normal.y * TEXTURE_BASE_AXES[i][0][1] + normal.z * TEXTURE_BASE_AXES[i][0][2];
+                if (d > best_dot)
+                {
+                    best_dot = d;
+                    best = i;
+                }
+            }
+            sv = tv = 0;
+            for (int k = 0; k < 3; k++)
+            {
+                if (TEXTURE_BASE_AXES[best][1][k] != 0.0) sv = k;
+                if (TEXTURE_BASE_AXES[best][2][k] != 0.0) tv = k;
+            }
+            u_sign = TEXTURE_BASE_AXES[best][1][sv];
+            v_sign = TEXTURE_BASE_AXES[best][2][tv];
+        }
+
+        double x(const Position &p) const
+        {
+            return sv == 0 ? p.x : (sv == 1 ? p.y : p.z);
+        }
+
+        double y(const Position &p) const
+        {
+            return tv == 0 ? p.x : (tv == 1 ? p.y : p.z);
+        }
+    };
+
+    // Texture parameters (shift x, shift y, rotation, scale x, scale y) from the linear mapping
+    // s * width = linear[0] . (x, y, 1), t * height = linear[1] . (x, y, 1). False if it has
+    // shear (not a brush face projection). The scale x is kept positive.
+    bool texture_parameters(const double linear[2][3], const TextureAxes &axes, unsigned int width, unsigned int height, double parameters[5])
+    {
+        // s row: u_sign * (a, b) = (cos, sin) / scale x
+        double length = sqrt(linear[0][0] * linear[0][0] + linear[0][1] * linear[0][1]);
+        if (length < 1e-9)
+        {
+            return false;
+        }
+        double angle = atan2(linear[0][1] * axes.u_sign, linear[0][0] * axes.u_sign);
+        double c = cos(angle), s = sin(angle);
+
+        // t row: v_sign * (a, b) = (-sin, cos) / scale y
+        double along = axes.v_sign * (-linear[1][0] * s + linear[1][1] * c);
+        double across = axes.v_sign * (linear[1][0] * c + linear[1][1] * s);
+        if (fabs(along) < 1e-9 || fabs(across / along) > TEXTURE_SHEAR_EPSILON)
+        {
+            return false;
+        }
+
+        double rotation = angle * 180.0 / M_PI;
+        if (rotation < 0.0)
+        {
+            rotation += 360.0;
+        }
+        if (fabs(rotation - floor(rotation + 0.5)) < 0.0001) // only print noise: far from the origin small angles matter
+        {
+            rotation = floor(rotation + 0.5);
+        }
+        if (rotation >= 360.0)
+        {
+            rotation -= 360.0;
+        }
+
+        for (int k = 0; k < 2; k++)
+        {
+            double size = k ? height : width;
+            double shift = fmod(linear[k][2], size);
+            if (shift < 0.0)
+            {
+                shift += size;
+            }
+            shift = floor(shift * 100.0 + 0.5) / 100.0;
+            if (shift >= size)
+            {
+                shift -= size;
+            }
+            parameters[k] = shift;
+        }
+        parameters[2] = rotation;
+        parameters[3] = 1.0 / length;
+        parameters[4] = 1.0 / along;
+        return true;
+    }
+
+    // least squares solution of value = a * x + b * y + c
+    bool fit_plane(const std::vector<double> &x, const std::vector<double> &y, const std::vector<double> &value, double result[3])
+    {
+        // normal equations, centered for precision
+        size_t n = x.size();
+        if (n < 3)
+        {
+            return false;
+        }
+        double mx = 0, my = 0, mv = 0;
+        for (size_t i = 0; i < n; i++)
+        {
+            mx += x[i];
+            my += y[i];
+            mv += value[i];
+        }
+        mx /= n;
+        my /= n;
+        mv /= n;
+        double sxx = 0, sxy = 0, syy = 0, sxv = 0, syv = 0;
+        for (size_t i = 0; i < n; i++)
+        {
+            double dx = x[i] - mx, dy = y[i] - my, dv = value[i] - mv;
+            sxx += dx * dx;
+            sxy += dx * dy;
+            syy += dy * dy;
+            sxv += dx * dv;
+            syv += dy * dv;
+        }
+        double det = sxx * syy - sxy * sxy;
+        if (fabs(det) < 1e-9 * std::max(1.0, sxx * syy))
+        {
+            return false;
+        }
+        result[0] = (sxv * syy - syv * sxy) / det;
+        result[1] = (syv * sxx - sxv * sxy) / det;
+        result[2] = mv - result[0] * mx - result[1] * my;
+        return true;
+    }
+
+    const double TEXTURE_SCALE_STEPS = 4096.0; // texture scales are snapped to multiples of 1 / this
+    const double TEXTURE_CLEAN_TEXELS = 0.5;   // max. error of snapped parameters on the face
+
+    // Fits the shift for the rotation and scale in parameters to the face vertices (x, y: base
+    // axis coordinates; values: s * width, t * height); returns the largest error in texels.
+    double fit_texture_shift(double parameters[5], const TextureAxes &axes, unsigned int width, unsigned int height, const std::vector<double> &x, const std::vector<double> &y, const std::vector<double> values[2])
+    {
+        double angle = parameters[2] * M_PI / 180.0;
+        double c = cos(angle), s = sin(angle);
+        // s * width = u_sign * (c * x + s * y) / scale x + shift x
+        // t * height = v_sign * (-s * x + c * y) / scale y + shift y
+        double rows[2][2] = {
+            { axes.u_sign * c / parameters[3], axes.u_sign * s / parameters[3] },
+            { -axes.v_sign * s / parameters[4], axes.v_sign * c / parameters[4] }
+        };
+
+        double error = 0.0;
+        for (int k = 0; k < 2; k++)
+        {
+            double size = k ? height : width;
+            double sum = 0.0;
+            for (size_t i = 0; i < x.size(); i++)
+            {
+                sum += values[k][i] - rows[k][0] * x[i] - rows[k][1] * y[i];
+            }
+            double shift = x.empty() ? 0.0 : sum / x.size();
+            for (size_t i = 0; i < x.size(); i++)
+            {
+                error = std::max(error, fabs(values[k][i] - rows[k][0] * x[i] - rows[k][1] * y[i] - shift));
+            }
+
+            shift = fmod(shift, size);
+            if (shift < 0.0)
+            {
+                shift += size;
+            }
+            shift = floor(shift * 100.0 + 0.5) / 100.0;
+            if (shift >= size)
+            {
+                shift -= size;
+            }
+            parameters[k] = shift;
+        }
+        return error;
+    }
+
+    const double EXACT_POINT_DISTANCE = 0.5; // draw vertices are rounded to about 0.25 units
+
+    // the exact position of a (rounded) draw vertex of a face: the nearest corner of the face
+    // winding, else the nearest point on an edge, else the vertex itself
+    Position exact_face_point(const Position &point, const Winding &winding)
+    {
+        double best = EXACT_POINT_DISTANCE;
+        Position result = point;
+        bool found = false;
+        for (size_t i = 0; i < winding.size(); i++)
+        {
+            double d = (winding[i] - point).length();
+            if (d < best)
+            {
+                best = d;
+                result = winding[i];
+                found = true;
+            }
+        }
+        if (found)
+        {
+            return result;
+        }
+
+        best = EXACT_POINT_DISTANCE;
+        for (size_t i = 0; i < winding.size(); i++)
+        {
+            const Position &a = winding[i], &b = winding[(i + 1) % winding.size()];
+            Vector edge = b - a;
+            double length2 = dot(edge, edge);
+            if (length2 <= 0.0)
+            {
+                continue;
+            }
+            double t = dot(point - a, edge) / length2;
+            if (t < 0.0 || t > 1.0)
+            {
+                continue;
+            }
+            Position on_edge = a + edge * t;
+            double d = (on_edge - point).length();
+            if (d < best)
+            {
+                best = d;
+                result = on_edge;
+            }
+        }
+        return result;
+    }
+
+    // the draw triangles of a model's brush faces, with their texture mapping
+    struct FaceTextureLookup
+    {
+        static const double CELL;
+
+        struct Entry
+        {
+            Position p[3];
+            float st[3][2];
+            Normal normal;
+            double distance;
+            double area;
+            unsigned int material_id;
+            unsigned int width, height;
+            double parameters[5]; // from this triangle alone (imprecise: positions are rounded)
+            double linear[2][3];
+        };
+
+        std::vector<Entry> entries;
+        std::unordered_map<long long, std::vector<unsigned int> > cells;
+
+        static long long cell(double value)
+        {
+            return (long long) floor(value / CELL);
+        }
+
+        void build(BSP_Handle *bsp, const Model &model, TextureSizes &sizes)
+        {
+            const DrawVertex1 *vertices = bsp->array<DrawVertex1>(DRAWVERTICES);
+            const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
+            const TriangleSoup *soups = bsp->array<TriangleSoup>(TRIANGLESOUPS);
+            unsigned int vertex_count = bsp->size(DRAWVERTICES);
+            unsigned int triangle_count = bsp->size(DRAWINDICES);
+
+            for (unsigned int s = model.trianglesoups_offset; s < model.trianglesoups_offset + model.trianglesoups_size && s < bsp->size(TRIANGLESOUPS); s++)
+            {
+                const TriangleSoup &soup = soups[s];
+                unsigned int width, height;
+                if ((soup.triangle_length % 3) || (soup.triangle_offset % 3) || !sizes.get(material_name(bsp, soup.material_id), width, height))
+                {
+                    continue;
+                }
+
+                for (unsigned int i = 0; i < soup.triangle_length / 3; i++)
+                {
+                    unsigned int t = (soup.triangle_offset / 3) + i;
+                    if (t >= triangle_count)
+                    {
+                        break;
+                    }
+
+                    Entry entry;
+                    bool valid = true;
+                    for (int v = 0; v < 3 && valid; v++)
+                    {
+                        unsigned int index = soup.vertex_offset + indices[t].vertex[v];
+                        valid = index < vertex_count;
+                        if (valid)
+                        {
+                            entry.p[v] = vertex_position(vertices[index]);
+                            entry.st[v][0] = vertices[index].st[0];
+                            entry.st[v][1] = vertices[index].st[1];
+                        }
+                    }
+                    if (!valid)
+                    {
+                        continue;
+                    }
+
+                    Normal normal = cross(entry.p[1] - entry.p[0], entry.p[2] - entry.p[0]);
+                    double length = normal.length();
+                    if (length < 0.01)
+                    {
+                        continue;
+                    }
+                    entry.normal = normal / length;
+                    entry.distance = dot(entry.normal, entry.p[0]);
+                    entry.area = 0.5 * length;
+                    entry.material_id = soup.material_id;
+                    entry.width = width;
+                    entry.height = height;
+
+                    TextureAxes axes(entry.normal);
+                    std::vector<double> x(3), y(3), value(3);
+                    for (int v = 0; v < 3; v++)
+                    {
+                        x[v] = axes.x(entry.p[v]);
+                        y[v] = axes.y(entry.p[v]);
+                    }
+                    bool fitted = true;
+                    for (int k = 0; k < 2 && fitted; k++)
+                    {
+                        for (int v = 0; v < 3; v++)
+                        {
+                            value[v] = entry.st[v][k] * (k ? height : width);
+                        }
+                        fitted = fit_plane(x, y, value, entry.linear[k]);
+                    }
+                    if (!fitted || !texture_parameters(entry.linear, axes, width, height, entry.parameters))
+                    {
+                        continue;
+                    }
+
+                    unsigned int id = entries.size();
+                    entries.push_back(entry);
+                    Position mins = entry.p[0], maxs = entry.p[0];
+                    for (int v = 1; v < 3; v++)
+                    {
+                        mins = Position(std::min(mins.x, entry.p[v].x), std::min(mins.y, entry.p[v].y), std::min(mins.z, entry.p[v].z));
+                        maxs = Position(std::max(maxs.x, entry.p[v].x), std::max(maxs.y, entry.p[v].y), std::max(maxs.z, entry.p[v].z));
+                    }
+                    for (long long cx = cell(mins.x - FACE_EPSILON); cx <= cell(maxs.x + FACE_EPSILON); cx++)
+                        for (long long cy = cell(mins.y - FACE_EPSILON); cy <= cell(maxs.y + FACE_EPSILON); cy++)
+                            for (long long cz = cell(mins.z - FACE_EPSILON); cz <= cell(maxs.z + FACE_EPSILON); cz++)
+                                cells[BrushLookup::key(cx, cy, cz)].push_back(id);
+                }
+            }
+        }
+
+        // true if the point lies inside the convex polygon (in its plane)
+        static bool inside(const Position &point, const Position *polygon, size_t count, const Normal &normal)
+        {
+            for (size_t i = 0; i < count; i++)
+            {
+                const Position &a = polygon[i], &b = polygon[(i + 1) % count];
+                Vector edge = b - a;
+                double length = edge.length();
+                if (length > 0.0 && dot(cross(edge, point - a), normal) < -FACE_EPSILON * length)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // the texture parameters of a brush face, from the draw triangles on it (same plane and
+        // material): the mapping covering most of the area is fitted to all its vertices
+        bool find(const Winding &winding, const BrushPlane &plane, BSP_Handle *bsp, double parameters[5]) const
+        {
+            if (winding.size() < 3)
+            {
+                return false;
+            }
+
+            Position mins = winding[0], maxs = winding[0], center(0, 0, 0);
+            for (size_t i = 0; i < winding.size(); i++)
+            {
+                mins = Position(std::min(mins.x, winding[i].x), std::min(mins.y, winding[i].y), std::min(mins.z, winding[i].z));
+                maxs = Position(std::max(maxs.x, winding[i].x), std::max(maxs.y, winding[i].y), std::max(maxs.z, winding[i].z));
+                center += winding[i];
+            }
+            center /= (double) winding.size();
+            Normal winding_normal = cross(winding[1] - winding[0], winding[2] - winding[0]);
+            for (size_t i = 3; dot(winding_normal, winding_normal) < 1e-6 && i < winding.size(); i++)
+            {
+                winding_normal = cross(winding[1] - winding[0], winding[i] - winding[0]);
+            }
+
+            // the draw triangles on the face
+            std::set<unsigned int> seen;
+            std::vector<unsigned int> candidates;
+            for (long long cx = cell(mins.x); cx <= cell(maxs.x); cx++)
+                for (long long cy = cell(mins.y); cy <= cell(maxs.y); cy++)
+                    for (long long cz = cell(mins.z); cz <= cell(maxs.z); cz++)
+                    {
+                        std::unordered_map<long long, std::vector<unsigned int> >::const_iterator it = cells.find(BrushLookup::key(cx, cy, cz));
+                        if (it == cells.end())
+                        {
+                            continue;
+                        }
+                        for (size_t c = 0; c < it->second.size(); c++)
+                        {
+                            unsigned int id = it->second[c];
+                            if (!seen.insert(id).second)
+                            {
+                                continue;
+                            }
+                            const Entry &entry = entries[id];
+                            Position triangle_center = (entry.p[0] + entry.p[1] + entry.p[2]) / 3.0;
+                            if (fabs(dot(entry.normal, plane.normal)) < 0.999 || fabs(dot(plane.normal, triangle_center) - plane.distance) > FACE_EPSILON)
+                            {
+                                continue;
+                            }
+                            if (entry.material_id != plane.material_id && strcmp(material_name(bsp, entry.material_id), material_name(bsp, plane.material_id)))
+                            {
+                                continue;
+                            }
+                            if (!inside(triangle_center, &winding[0], winding.size(), winding_normal) && !inside(center, entry.p, 3, entry.normal))
+                            {
+                                continue;
+                            }
+                            candidates.push_back(id);
+                        }
+                    }
+            if (candidates.empty())
+            {
+                return false;
+            }
+
+            // the largest triangle of the mapping covering most of the area (coarse comparison:
+            // single triangles give imprecise parameters)
+            std::map<std::string, std::pair<double, unsigned int> > votes;
+            for (size_t c = 0; c < candidates.size(); c++)
+            {
+                const Entry &entry = entries[candidates[c]];
+                char key[128];
+                snprintf(key, sizeof(key), "%.0f %.2f %.2f", fmod(entry.parameters[2] + 0.5, 360.0) - 0.5, entry.parameters[3], entry.parameters[4]);
+                std::pair<double, unsigned int> &vote = votes.insert(std::make_pair(std::string(key), std::make_pair(0.0, candidates[c]))).first->second;
+                vote.first += entry.area;
+                if (entry.area > entries[vote.second].area)
+                {
+                    vote.second = candidates[c];
+                }
+            }
+            double best_area = 0.0;
+            unsigned int reference = candidates[0];
+            for (std::map<std::string, std::pair<double, unsigned int> >::const_iterator it = votes.begin(); it != votes.end(); it++)
+            {
+                if (it->second.first > best_area)
+                {
+                    best_area = it->second.first;
+                    reference = it->second.second;
+                }
+            }
+
+            // all vertices of the triangles the mapping predicts, with the whole number the
+            // compiler added to each surface removed, fitted together; repeated with a tighter
+            // tolerance as the mapping gets more precise
+            const Entry &ref = entries[reference];
+            TextureAxes axes(plane.normal); // the axes q3map picks for the face as written (ties at 45 degrees)
+
+            // draw vertices are rounded, but the compiler computed s and t at the exact positions:
+            // far from the world origin the rounding error changes the fitted rotation a lot. Use
+            // the exact face corners, or points on the face edges, where the vertices lie.
+            std::vector<Position> exact;
+            for (size_t c = 0; c < candidates.size(); c++)
+            {
+                const Entry &entry = entries[candidates[c]];
+                for (int v = 0; v < 3; v++)
+                {
+                    exact.push_back(exact_face_point(entry.p[v], winding));
+                }
+            }
+
+            double linear[2][3];
+            memcpy(linear, ref.linear, sizeof(linear));
+            const double tolerances[3] = { 16.0, TEXTURE_INLIER_TEXELS, 0.5 };
+            bool fitted = false;
+            std::vector<double> x, y, values[2];
+            for (int pass = 0; pass < 3; pass++)
+            {
+                x.clear();
+                y.clear();
+                values[0].clear();
+                values[1].clear();
+                for (size_t c = 0; c < candidates.size(); c++)
+                {
+                    const Entry &entry = entries[candidates[c]];
+                    if (entry.width != ref.width || entry.height != ref.height)
+                    {
+                        continue;
+                    }
+
+                    double offset[2] = { 0.0, 0.0 };
+                    bool inlier = true;
+                    for (int k = 0; k < 2 && inlier; k++)
+                    {
+                        double size = k ? ref.height : ref.width;
+                        for (int v = 0; v < 3 && inlier; v++)
+                        {
+                            const Position &p = exact[c * 3 + v];
+                            double predicted = linear[k][0] * axes.x(p) + linear[k][1] * axes.y(p) + linear[k][2];
+                            double difference = entry.st[v][k] * size - predicted;
+                            double whole = floor(difference / size + 0.5) * size;
+                            if (v == 0)
+                            {
+                                offset[k] = whole;
+                            }
+                            // one whole number per triangle (one surface), and a small remainder
+                            inlier = whole == offset[k] && fabs(difference - whole) < tolerances[pass];
+                        }
+                    }
+                    if (!inlier)
+                    {
+                        continue;
+                    }
+
+                    for (int v = 0; v < 3; v++)
+                    {
+                        x.push_back(axes.x(exact[c * 3 + v]));
+                        y.push_back(axes.y(exact[c * 3 + v]));
+                        values[0].push_back(entry.st[v][0] * ref.width - offset[0]);
+                        values[1].push_back(entry.st[v][1] * ref.height - offset[1]);
+                    }
+                }
+
+                double refined[2][3];
+                if (!fit_plane(x, y, values[0], refined[0]) || !fit_plane(x, y, values[1], refined[1]))
+                {
+                    break;
+                }
+                memcpy(linear, refined, sizeof(linear));
+                fitted = true;
+            }
+
+            if (!fitted || !texture_parameters(linear, axes, ref.width, ref.height, parameters))
+            {
+                for (int k = 0; k < 5; k++)
+                {
+                    parameters[k] = ref.parameters[k];
+                }
+                return true;
+            }
+
+            // The fit is still imprecise (rounded positions, small faces), and mappers use whole
+            // degrees and simple scales: take those if they reproduce the face, with the shift
+            // fitted again (the rotation turns around the world origin, so a slightly different
+            // angle needs a different shift)
+            double clean[5];
+            clean[2] = floor(parameters[2] + 0.5);
+            if (clean[2] >= 360.0)
+            {
+                clean[2] -= 360.0;
+            }
+            clean[3] = floor(parameters[3] * TEXTURE_SCALE_STEPS + 0.5) / TEXTURE_SCALE_STEPS;
+            clean[4] = floor(parameters[4] * TEXTURE_SCALE_STEPS + 0.5) / TEXTURE_SCALE_STEPS;
+            if (clean[3] != 0.0 && clean[4] != 0.0 && fit_texture_shift(clean, axes, ref.width, ref.height, x, y, values) <= TEXTURE_CLEAN_TEXELS)
+            {
+                memcpy(parameters, clean, sizeof(clean));
+            }
+            return true;
+        }
+    };
+
+    const double FaceTextureLookup::CELL = 256.0;
 
     ////////////////////////////////////////////////////////////////
     // Quad strips (CoD1 terrain patches with 2 rows)
@@ -2286,6 +2883,21 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
 
     std::vector<BrushPlane> planes;
 
+    // image sizes of the textures (CoD1), for the brush face texture alignment
+    TextureSizes texture_sizes;
+    if (settings.map_version == 1 && have_brushes && have_triangles && settings.map_brushes)
+    {
+        if (settings.game_path.empty())
+        {
+            fprintf(stderr, "WARNING: game_path is not set, brush textures are not aligned\n");
+        }
+        else if (!texture_sizes.load(settings.game_path))
+        {
+            fprintf(stderr, "WARNING: no texture images found in the .pk3 files of `%s', brush textures are not aligned\n", settings.game_path.c_str());
+        }
+    }
+    unsigned int faces_aligned = 0, faces_unaligned = 0;
+
     // collision surfaces of the solid patches (CoD1), shared by all models
     CollisionLookup collision;
     if (settings.map_version == 1)
@@ -2326,6 +2938,11 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
 
         unsigned int brush_i = 0;
         BrushLookup lookup;
+        FaceTextureLookup face_textures;
+        if (!texture_sizes.empty())
+        {
+            face_textures.build(bsp, model, texture_sizes);
+        }
 
         if (have_brushes && settings.map_brushes)
         {
@@ -2349,7 +2966,29 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
 
                 std::vector<Position> side_points;
                 std::vector<unsigned int> side_materials;
-                side_dropped += brush_faces(planes, side_points, side_materials);
+                std::vector<Winding> side_windings;
+                side_dropped += brush_faces(planes, side_points, side_materials, &side_windings);
+
+                // texture alignment, from the draw triangles of each face (before moving by the
+                // origin: q3map projects brush model textures in model space)
+                std::vector<std::vector<double> > side_textures(side_materials.size());
+                for (size_t i = 0; i < side_materials.size() && !face_textures.entries.empty(); i++)
+                {
+                    BrushPlane plane;
+                    plane.normal = map_plane_normal(side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2]);
+                    plane.distance = dot(plane.normal, side_points[i * 3]);
+                    plane.material_id = side_materials[i];
+                    double parameters[5];
+                    if (face_textures.find(side_windings[i], plane, bsp, parameters))
+                    {
+                        side_textures[i].assign(parameters, parameters + 5);
+                        faces_aligned++;
+                    }
+                    else
+                    {
+                        faces_unaligned++;
+                    }
+                }
                 for (size_t i = 0; i < side_points.size(); i++)
                 {
                     side_points[i] += origin;
@@ -2386,7 +3025,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
 
                 for (size_t i = 0; i < side_materials.size(); i++)
                 {
-                    write_brush(output, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]));
+                    write_brush(output, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]), side_textures[i].empty() ? NULL : &side_textures[i][0]);
                 }
 
                 fprintf(output, "}\n");
@@ -2438,6 +3077,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     printf("100.0%%\n");
 
     printf("    %u brushes written, %u skipped, %u bevel / degenerate sides removed\n", brush_total - brush_failed, brush_failed, side_dropped);
+    if (!texture_sizes.empty())
+    {
+        printf("    %u brush faces with recovered texture alignment, %u without (not drawn, or image not found)\n", faces_aligned, faces_unaligned);
+    }
     printf("    %u triangles written, %u skipped (part of a brush face)\n", triangles_written, triangles_skipped);
 }
 

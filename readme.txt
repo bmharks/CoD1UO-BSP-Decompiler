@@ -33,6 +33,9 @@ Use map_version = 0 (format picked from the BSP) and caulk_triangles = 0. These
 are now the defaults in bin/settings.lua. The old defaults wrote CoD5-format
 maps and made all terrain invisible caulk.
 
+Set game_path in bin/settings.lua to the game's main folder (the one with the
+.pk3 files). Without it the brush textures are not aligned (see below).
+
 
 Why recompiling failed
 ----------------------
@@ -158,6 +161,36 @@ rocket 8428 -> 7433. Still far more than the original source maps: the
 compiler simplifies and splits the grids, so most of them cannot be recovered.
 
 
+How brush texture alignment is recovered
+----------------------------------------
+
+The UO q3map projects brush textures like Quake 3: the base axes u, v are
+picked by the face normal (first best of floor, ceiling, west, east, south,
+north), rotated, divided by the scale, then s = (p.u' + shift x) / width and
+t = (p.v' + shift y) / height, width and height being the image size (tested
+with compiled test brushes). The compiler adds a whole number to s and t per
+surface. Brush faces are drawn as triangles that keep s and t, so the
+parameters can be solved (FaceTextureLookup in src/map.cpp):
+
+- Image sizes come from the .pk3 files (src/texture_sizes.cpp): the shader's
+  qer_editorimage if it has one, else the image named like the material, else
+  the first stage's map. The DDS, TGA or JPEG header gives the size.
+- The draw triangles on a face (same plane and material) are found, and the
+  mapping covering most of the area is fitted to all their vertices (least
+  squares, the whole number of each surface removed).
+- Draw vertices are rounded to about 0.25 units, but s and t were computed at
+  the exact positions. The rotation turns around the world origin, so far from
+  it a tiny angle error moves the texture by many texels. The vertices are
+  therefore snapped to the exact face corners / edges before fitting, and
+  whole-degree rotations and scales in steps of 1/4096 are preferred when they
+  reproduce the face within half a texel (the shift is fitted again for them).
+
+Over all 16 multiplayer maps, 89 % of the drawn triangles match the original
+texture coordinates within half a texel, 10 % within 4 texels (the rounding
+of the positions limits the measurement), 1 % differ (worst: mp_hurtgen,
+3.7 %). Before, about 70 % differed (mp_harbor: 72 %).
+
+
 Remaining differences (mp_foy, original vs. recompiled)
 -------------------------------------------------------
 
@@ -183,11 +216,20 @@ Remaining differences (mp_foy, original vs. recompiled)
 Limitations
 -----------
 
-- Texture alignment of brush faces is not recovered. All faces are written with
-  offset 0 0, rotation 0, scale 1 1. Terrain patches keep their exact texture
-  coordinates and vertex colours.
-- The map has not been lit. flare needs the retail game .pk3 files; without them
-  it fails, even on the original map.
+- Brush texture alignment is recovered only with game_path set (q3map divides
+  by the image size, which only the .pk3 files have). Without it, faces get
+  offset 0 0, rotation 0, scale 1 1. Faces that are never drawn (hidden, tool
+  textures) have no triangles to recover from and also get the default.
+  Terrain patches keep their exact texture coordinates and vertex colours.
+- Brush model faces are fitted in model space, as Quake 3's q3map projects
+  them (checked on pavlov's brush models: 87 % within half a texel, 0.3 %
+  differ).
+- The map has not been lit. flare (the light compiler) does not start under
+  Wine here: its file system finds no search path ("Filesystem call made
+  without initialization"), even for the original BSP. It reads only
+  flare.cfg and never looks at the game folders, with any of -basedir,
+  -gamedir, -game or working folder tried. It is also an OpenGL viewer. Try
+  it on Windows, or disassemble its FS_Startup.
 - Only CoD1 / UO output (map_version 1) was tested. The CoD2+ output (mesh
   triangles, map_version 2-5) is unchanged in format and untested.
 - Terrain and curves are written as patchTerrainDef3 grids and strips, still

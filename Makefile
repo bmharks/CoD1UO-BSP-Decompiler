@@ -1,12 +1,12 @@
 # Linux / POSIX build of the BSP decompiler.
 #   make            -> bin/bsp_decompiler
-# Requires: g++, boost_filesystem, lua 5.1 (headers + lib).
+# Requires: g++, boost_filesystem, zlib, lua 5.1 (headers + lib).
 
 CXX      ?= g++
 LUA_PKG  ?= $(shell pkg-config --exists lua-5.1 && echo lua-5.1 || echo lua5.1)
 CXXFLAGS ?= -O2 -g
 CXXFLAGS += -DRELEASE -IBSP/include $(shell pkg-config --cflags $(LUA_PKG))
-LDLIBS   += -lboost_filesystem $(shell pkg-config --libs $(LUA_PKG))
+LDLIBS   += -lboost_filesystem -lz $(shell pkg-config --libs $(LUA_PKG))
 
 SRCS = $(wildcard src/*.cpp) BSP/src/bsp.cpp BSP/src/lumps.cpp
 OBJS = $(patsubst %.cpp,build/%.o,$(SRCS))
