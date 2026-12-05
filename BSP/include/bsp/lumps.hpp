@@ -77,7 +77,12 @@ namespace BSP
         SIMPLEAABBTREES,
         LIGHTREGIONS,
         LIGHTREGIONHULLS,
-        LIGHTREGIONAXES
+        LIGHTREGIONAXES,
+
+        // cod1 patch collision
+        PATCHCOLLISIONS,
+        PATCHCOLLISIONVERTICES,
+        PATCHCOLLISIONINDICES
     };
 
     ////////////////////////////////////////////////////////////////
@@ -275,6 +280,37 @@ namespace BSP
     {
         float unknown[6];
         unsigned short unknown2[4];
+
+        void write(FILE *output) const;
+    };
+
+    // CoD1 lump 24: the collision surface of a patch. Terrain (flags 1): a triangle list of
+    // index_count indices (relative to vertex_offset) from index_offset. Curve (flags 0):
+    // a grid of width x height bezier control points from control_offset.
+    struct PatchCollision
+    {
+        unsigned short material_id;
+        unsigned short flags;
+        unsigned short width;   // terrain: vertex count
+        unsigned short height;  // terrain: index count
+        unsigned int vertex_offset;
+        unsigned int index_offset; // curve: offset of the control points
+
+        void write(FILE *output) const;
+    };
+
+    // CoD1 lump 25
+    struct PatchCollisionVertex
+    {
+        float position[3];
+
+        void write(FILE *output) const;
+    };
+
+    // CoD1 lump 26
+    struct PatchCollisionIndex
+    {
+        unsigned short vertex;
 
         void write(FILE *output) const;
     };

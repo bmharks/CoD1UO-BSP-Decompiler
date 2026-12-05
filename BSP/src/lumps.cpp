@@ -65,7 +65,12 @@ namespace BSP
         "SimpleAABBTrees",
         "LightRegions",
         "LightRegionHulls",
-        "LightRegionAxes"
+        "LightRegionAxes",
+
+        // cod1 patch collision
+        "PatchCollisions",
+        "PatchCollisionVertices",
+        "PatchCollisionIndices"
     };
 
     ////////////////////////////////////////////////////////////////
@@ -179,6 +184,21 @@ namespace BSP
     void CollisionPart::write(FILE *output) const
     {
         fprintf(output, "%4i %4i %4i %4i %4i %4i", unknown[0], unknown[1], unknown[2], unknown[3], unknown[4], unknown[5]);
+    }
+
+    void PatchCollision::write(FILE *output) const
+    {
+        fprintf(output, "%6u %6u %6u %6u %6u %6u", material_id, flags, width, height, vertex_offset, index_offset);
+    }
+
+    void PatchCollisionVertex::write(FILE *output) const
+    {
+        fprintf(output, "%12g %12g %12g", position[0], position[1], position[2]);
+    }
+
+    void PatchCollisionIndex::write(FILE *output) const
+    {
+        fprintf(output, "%6u", vertex);
     }
 
     void CollisionAABB::write(FILE *output) const

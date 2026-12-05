@@ -23,7 +23,9 @@ namespace
     const double WINDING_SIZE = 262144.0; // half size of a base winding, larger than any map
     const double FACE_EPSILON = 0.25;     // tolerance used when matching triangles to brush faces (draw vertices are rounded)
     const double SNAP_EPSILON = 0.01;     // brush points closer than this to an integer are snapped
-    const unsigned int MAX_STRIP_COLUMNS = 16; // max. vertices in a row of a decompiled terrain patch
+    const unsigned int MAX_PATCH_SIZE = 16;    // max. rows / columns of a decompiled terrain patch (the original maps use up to 15)
+    const unsigned int MIN_GRID_QUADS = 4;
+    const unsigned int CONTENTS_NONCOLLIDING = 4; // patch contents flag: no collision surface     // smaller quad grids are written as strips (fewer patches overall)
 
     typedef std::vector<Vector> Winding;
 
@@ -577,6 +579,226 @@ namespace
     const double BrushLookup::CELL = 512.0;
 
     ////////////////////////////////////////////////////////////////
+    // Spatial lookup of the patch collision surfaces (CoD1)
+    ////////////////////////////////////////////////////////////////
+    //
+    // Only some of the original patches were solid: q3map adds every solid patch to a fixed size
+    // collision table (MAX_MAP_PATCHCOLLIDES), and the original maps often relied on clip brushes
+    // instead. The BSP keeps the collision surfaces of the solid patches (lumps 24-26): terrain
+    // as triangles, curves as bezier control grids. A draw triangle collided in the original if
+    // it lies on one of them.
+
+    struct CollisionLookup
+    {
+        static const double CELL;
+        static const double DISTANCE;     // max. distance of a draw triangle's center to the collision surface
+        static const int CURVE_STEPS = 8; // tessellation of each 3 x 3 bezier block
+
+        struct Triangle
+        {
+            Position p[3];
+            unsigned int material_id;
+        };
+
+        std::vector<Triangle> triangles;
+        std::unordered_map<long long, std::vector<unsigned int> > cells;
+        bool available;
+
+        CollisionLookup() :
+            available(false)
+        {
+        }
+
+        static long long cell(double value)
+        {
+            return (long long) floor(value / CELL);
+        }
+
+        void add(const Position &a, const Position &b, const Position &c, unsigned int material_id)
+        {
+            Triangle triangle;
+            triangle.p[0] = a;
+            triangle.p[1] = b;
+            triangle.p[2] = c;
+            triangle.material_id = material_id;
+
+            unsigned int id = triangles.size();
+            triangles.push_back(triangle);
+
+            Position mins(std::min(a.x, std::min(b.x, c.x)), std::min(a.y, std::min(b.y, c.y)), std::min(a.z, std::min(b.z, c.z)));
+            Position maxs(std::max(a.x, std::max(b.x, c.x)), std::max(a.y, std::max(b.y, c.y)), std::max(a.z, std::max(b.z, c.z)));
+            for (long long x = cell(mins.x - DISTANCE); x <= cell(maxs.x + DISTANCE); x++)
+                for (long long y = cell(mins.y - DISTANCE); y <= cell(maxs.y + DISTANCE); y++)
+                    for (long long z = cell(mins.z - DISTANCE); z <= cell(maxs.z + DISTANCE); z++)
+                        cells[BrushLookup::key(x, y, z)].push_back(id);
+        }
+
+        static Position bezier(const Position &a, const Position &b, const Position &c, double t)
+        {
+            return a * ((1.0 - t) * (1.0 - t)) + b * (2.0 * t * (1.0 - t)) + c * (t * t);
+        }
+
+        void build(BSP_Handle *bsp)
+        {
+            if (!bsp->exists(PATCHCOLLISIONS) || !bsp->exists(PATCHCOLLISIONVERTICES) || !bsp->exists(PATCHCOLLISIONINDICES))
+            {
+                return;
+            }
+            available = true;
+
+            const PatchCollision *patches = bsp->array<PatchCollision>(PATCHCOLLISIONS);
+            const PatchCollisionVertex *vertices = bsp->array<PatchCollisionVertex>(PATCHCOLLISIONVERTICES);
+            const PatchCollisionIndex *indices = bsp->array<PatchCollisionIndex>(PATCHCOLLISIONINDICES);
+            unsigned int vertex_count = bsp->size(PATCHCOLLISIONVERTICES);
+            unsigned int index_count = bsp->size(PATCHCOLLISIONINDICES);
+
+            for (unsigned int i = 0; i < bsp->size(PATCHCOLLISIONS); i++)
+            {
+                const PatchCollision &patch = patches[i];
+                if (patch.flags == 1)
+                {
+                    // terrain: triangle list
+                    if (patch.vertex_offset + patch.width > vertex_count || patch.index_offset + patch.height > index_count)
+                    {
+                        continue;
+                    }
+                    for (unsigned int j = 0; j + 2 < patch.height; j += 3)
+                    {
+                        Position p[3];
+                        bool valid = true;
+                        for (int v = 0; v < 3; v++)
+                        {
+                            unsigned int index = indices[patch.index_offset + j + v].vertex;
+                            valid = valid && index < patch.width;
+                            const float *position = vertices[patch.vertex_offset + (valid ? index : 0)].position;
+                            p[v] = Position(position[0], position[1], position[2]);
+                        }
+                        if (valid)
+                        {
+                            add(p[0], p[1], p[2], patch.material_id);
+                        }
+                    }
+                }
+                else if (patch.flags == 0)
+                {
+                    // curve: width x height control points, row by row, made of 3 x 3 bezier blocks
+                    unsigned int width = patch.width, height = patch.height;
+                    if (width < 3 || height < 3 || !(width & 1) || !(height & 1) || patch.index_offset + width * height > vertex_count)
+                    {
+                        continue;
+                    }
+                    for (unsigned int r = 0; r + 2 < height; r += 2)
+                    {
+                        for (unsigned int c = 0; c + 2 < width; c += 2)
+                        {
+                            Position control[3][3];
+                            for (int y = 0; y < 3; y++)
+                            {
+                                for (int x = 0; x < 3; x++)
+                                {
+                                    const float *position = vertices[patch.index_offset + (r + y) * width + c + x].position;
+                                    control[y][x] = Position(position[0], position[1], position[2]);
+                                }
+                            }
+
+                            Position grid[CURVE_STEPS + 1][CURVE_STEPS + 1];
+                            for (int v = 0; v <= CURVE_STEPS; v++)
+                            {
+                                double tv = (double) v / CURVE_STEPS;
+                                Position column[3];
+                                for (int x = 0; x < 3; x++)
+                                {
+                                    column[x] = bezier(control[0][x], control[1][x], control[2][x], tv);
+                                }
+                                for (int u = 0; u <= CURVE_STEPS; u++)
+                                {
+                                    grid[v][u] = bezier(column[0], column[1], column[2], (double) u / CURVE_STEPS);
+                                }
+                            }
+
+                            for (int v = 0; v < CURVE_STEPS; v++)
+                            {
+                                for (int u = 0; u < CURVE_STEPS; u++)
+                                {
+                                    add(grid[v][u], grid[v][u + 1], grid[v + 1][u], patch.material_id);
+                                    add(grid[v + 1][u], grid[v][u + 1], grid[v + 1][u + 1], patch.material_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // squared distance of a point to a triangle
+        static double distance_squared(const Position &point, const Triangle &triangle)
+        {
+            const Position &a = triangle.p[0], &b = triangle.p[1], &c = triangle.p[2];
+            Vector ab = b - a, ac = c - a, ap = point - a;
+            double d1 = dot(ab, ap), d2 = dot(ac, ap);
+            if (d1 <= 0.0 && d2 <= 0.0) return dot(ap, ap);
+
+            Vector bp = point - b;
+            double d3 = dot(ab, bp), d4 = dot(ac, bp);
+            if (d3 >= 0.0 && d4 <= d3) return dot(bp, bp);
+
+            double vc = d1 * d4 - d3 * d2;
+            if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+            {
+                Vector d = ap - ab * (d1 / (d1 - d3));
+                return dot(d, d);
+            }
+
+            Vector cp = point - c;
+            double d5 = dot(ab, cp), d6 = dot(ac, cp);
+            if (d6 >= 0.0 && d5 <= d6) return dot(cp, cp);
+
+            double vb = d5 * d2 - d1 * d6;
+            if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+            {
+                Vector d = ap - ac * (d2 / (d2 - d6));
+                return dot(d, d);
+            }
+
+            double va = d3 * d6 - d5 * d4;
+            if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0)
+            {
+                Vector d = bp - (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+                return dot(d, d);
+            }
+
+            double denominator = 1.0 / (va + vb + vc);
+            Vector d = ap - ab * (vb * denominator) - ac * (vc * denominator);
+            return dot(d, d);
+        }
+
+        // true if the triangle lies on a collision surface of the same material (compared by name)
+        bool collides(const Position triangle[3], unsigned int material_id, BSP_Handle *bsp) const
+        {
+            Position center = (triangle[0] + triangle[1] + triangle[2]) / 3.0;
+            std::unordered_map<long long, std::vector<unsigned int> >::const_iterator it = cells.find(BrushLookup::key(cell(center.x), cell(center.y), cell(center.z)));
+            if (it == cells.end())
+            {
+                return false;
+            }
+
+            for (size_t i = 0; i < it->second.size(); i++)
+            {
+                const Triangle &candidate = triangles[it->second[i]];
+                if (distance_squared(center, candidate) <= DISTANCE * DISTANCE &&
+                    (candidate.material_id == material_id || !strcmp(material_name(bsp, candidate.material_id), material_name(bsp, material_id))))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    const double CollisionLookup::CELL = 256.0;
+    const double CollisionLookup::DISTANCE = 1.0;
+
+    ////////////////////////////////////////////////////////////////
     // Quad strips (CoD1 terrain patches with 2 rows)
     ////////////////////////////////////////////////////////////////
     //
@@ -766,12 +988,22 @@ namespace
                     continue;
                 }
 
-                // single triangle (p, x, q): quad with a collapsed corner, (q, x, x) is degenerate
-                // and dropped by q3map (a midpoint would create a T-junction q3map cannot merge)
-                strip.top.push_back(x);
-                strip.bottom.push_back(x);
+                // single triangle (p, x, q): a fan step, a quad with one corner repeated. Its other
+                // triangle repeats a vertex and is dropped by q3map; its edges are edges of the real
+                // triangle, so nothing new is connected. Either the top vertex stays, quad
+                // (p, p | q, x) -> rung (p, x), or the bottom one, quad (p, x | q, q) -> rung (x, q);
+                // take the one the strip can continue from.
+                if (find(x, p) != NONE || find(q, x) == NONE)
+                {
+                    strip.top.push_back(p);
+                    strip.bottom.push_back(x);
+                }
+                else
+                {
+                    strip.top.push_back(x);
+                    strip.bottom.push_back(q);
+                }
                 strip.turned.push_back(false);
-                return;
             }
         }
 
@@ -817,10 +1049,398 @@ namespace
                     continue;
                 }
 
-                return; // a single triangle on the left is left for another strip
+                // single triangle (x, p, q): a fan step, quad (p, p | x, q) -> rung (p, x) or
+                // quad (x, p | q, q) -> rung (x, q)
+                used[t2] = true;
+                members.push_back(t2);
+                if (find(p, x) != NONE || find(x, q) == NONE)
+                {
+                    strip.top.insert(strip.top.begin(), p);
+                    strip.bottom.insert(strip.bottom.begin(), x);
+                }
+                else
+                {
+                    strip.top.insert(strip.top.begin(), x);
+                    strip.bottom.insert(strip.bottom.begin(), q);
+                }
+                strip.turned.insert(strip.turned.begin(), false);
             }
         }
     };
+
+    ////////////////////////////////////////////////////////////////
+    // Quad grids (CoD1 terrain patches with any number of rows)
+    ////////////////////////////////////////////////////////////////
+    //
+    // A patchTerrainDef3 is a grid of R x C vertices V[i][j]. Quad (i, j) has the corners
+    // a = V[i][j], b = V[i][j+1], c = V[i+1][j], d = V[i+1][j+1] and is split into (a, b, c) and
+    // (c, b, d), or, if the "turned" flag of V[i][j] is set, into (a, d, c) and (d, a, b).
+    //
+    // Grids are grown from a seed quad by whole rows and columns. The compiler stores the
+    // triangles without the original grid order, so this works on the mesh: a row can be added
+    // below a grid if every quad of it exists and the quads share their corners. Rows above and
+    // columns left and right are added the same way after rotating the grid, which keeps the
+    // winding of the triangles. Fewer, larger patches need less lightmap space and fewer patch
+    // collision structures, and are closer to the original source map.
+
+    struct QuadGrid
+    {
+        std::vector<std::vector<unsigned int> > rows; // vertex indices, rows[i][j] = V[i][j]
+        std::vector<std::vector<bool> > turned;      // per quad, set when the grid is complete
+
+        unsigned int height() const { return rows.size(); }
+        unsigned int width() const { return rows.empty() ? 0 : rows[0].size(); }
+
+        // rotations of the vertex grid (rotations keep the winding of the triangles)
+        void rotate_clockwise() // the right column becomes the bottom row
+        {
+            std::vector<std::vector<unsigned int> > rotated(width(), std::vector<unsigned int>(height()));
+            for (unsigned int i = 0; i < width(); i++)
+            {
+                for (unsigned int j = 0; j < height(); j++)
+                {
+                    rotated[i][j] = rows[height() - 1 - j][i];
+                }
+            }
+            rows.swap(rotated);
+        }
+
+        void rotate_counterclockwise() // the left column becomes the bottom row
+        {
+            std::vector<std::vector<unsigned int> > rotated(width(), std::vector<unsigned int>(height()));
+            for (unsigned int i = 0; i < width(); i++)
+            {
+                for (unsigned int j = 0; j < height(); j++)
+                {
+                    rotated[i][j] = rows[j][width() - 1 - i];
+                }
+            }
+            rows.swap(rotated);
+        }
+
+        void rotate_half() // the top row becomes the bottom row
+        {
+            std::reverse(rows.begin(), rows.end());
+            for (size_t i = 0; i < rows.size(); i++)
+            {
+                std::reverse(rows[i].begin(), rows[i].end());
+            }
+        }
+    };
+
+    class GridBuilder
+    {
+    public:
+        // normals: one per triangle (not normalized), to keep both triangles of a quad facing the
+        // same way (double-sided geometry has every triangle twice, with both windings)
+        GridBuilder(const std::vector<IndexedTriangle> &triangles, const std::vector<Vector> &normals) :
+            triangles(triangles),
+            normals(normals),
+            used(triangles.size(), false)
+        {
+            for (unsigned int t = 0; t < triangles.size(); t++)
+            {
+                for (int e = 0; e < 3; e++)
+                {
+                    edges[directed_edge(triangles[t].v[e], triangles[t].v[(e + 1) % 3])].push_back(t);
+                }
+            }
+        }
+
+        // grids of at least min_quads quads; the triangles of all other ones are returned in rest
+        void build(unsigned int max_size, unsigned int min_quads, std::vector<QuadGrid> &grids, std::vector<IndexedTriangle> &rest)
+        {
+            // seeds: triangles with few neighbours (corners and borders of grids) first
+            std::vector<std::pair<unsigned int, unsigned int> > order;
+            for (unsigned int t = 0; t < triangles.size(); t++)
+            {
+                unsigned int neighbours = 0;
+                for (int e = 0; e < 3; e++)
+                {
+                    neighbours += edges.count(directed_edge(triangles[t].v[(e + 1) % 3], triangles[t].v[e])) != 0;
+                }
+                order.push_back(std::make_pair(neighbours, t));
+            }
+            std::stable_sort(order.begin(), order.end());
+
+            for (size_t o = 0; o < order.size(); o++)
+            {
+                unsigned int t = order[o].second;
+                if (used[t])
+                {
+                    continue;
+                }
+
+                // each edge of the seed triangle as the top edge of the first quad; keep the largest grid
+                QuadGrid best;
+                std::vector<unsigned int> best_members;
+                for (int e = 0; e < 3; e++)
+                {
+                    QuadGrid grid;
+                    std::vector<unsigned int> members;
+                    std::vector<unsigned int> top;
+                    top.push_back(triangles[t].v[e]);
+                    top.push_back(triangles[t].v[(e + 1) % 3]);
+                    grid.rows.push_back(top);
+
+                    if (extend_down(grid, members))
+                    {
+                        grow(grid, members, max_size);
+                    }
+
+                    for (size_t m = 0; m < members.size(); m++)
+                    {
+                        used[members[m]] = false;
+                    }
+                    if (members.size() > best_members.size())
+                    {
+                        best = grid;
+                        best_members = members;
+                    }
+                }
+
+                if (best_members.size() >= 2 * min_quads)
+                {
+                    for (size_t m = 0; m < best_members.size(); m++)
+                    {
+                        used[best_members[m]] = true;
+                    }
+                    set_turned(best, best_members);
+                    grids.push_back(best);
+                }
+            }
+
+            for (unsigned int t = 0; t < triangles.size(); t++)
+            {
+                if (!used[t])
+                {
+                    rest.push_back(triangles[t]);
+                }
+            }
+        }
+
+    private:
+        static const unsigned int NONE = 0xffffffff;
+
+        const std::vector<IndexedTriangle> &triangles;
+        const std::vector<Vector> &normals;
+        std::vector<bool> used;
+        std::unordered_map<unsigned long long, std::vector<unsigned int> > edges;
+
+        // unused triangle containing the directed edge from -> to (facing like triangle "like")
+        unsigned int find(unsigned int from, unsigned int to, unsigned int like = NONE) const
+        {
+            std::unordered_map<unsigned long long, std::vector<unsigned int> >::const_iterator it = edges.find(directed_edge(from, to));
+            if (it != edges.end())
+            {
+                for (size_t i = 0; i < it->second.size(); i++)
+                {
+                    unsigned int t = it->second[i];
+                    if (!used[t] && t != like && (like == NONE || dot(normals[t], normals[like]) > 0.0))
+                    {
+                        return t;
+                    }
+                }
+            }
+            return NONE;
+        }
+
+        unsigned int third(unsigned int t, unsigned int a, unsigned int b) const
+        {
+            for (int v = 0; v < 3; v++)
+            {
+                if (triangles[t].v[v] != a && triangles[t].v[v] != b)
+                {
+                    return triangles[t].v[v];
+                }
+            }
+            return NONE;
+        }
+
+        // a triangle with its winding (rotated to start at the smallest index): double-sided
+        // geometry has the same vertices in both windings
+        static std::vector<unsigned int> winding_key(unsigned int a, unsigned int b, unsigned int c)
+        {
+            std::vector<unsigned int> key;
+            if (a <= b && a <= c)
+            {
+                key.push_back(a); key.push_back(b); key.push_back(c);
+            }
+            else if (b <= a && b <= c)
+            {
+                key.push_back(b); key.push_back(c); key.push_back(a);
+            }
+            else
+            {
+                key.push_back(c); key.push_back(a); key.push_back(b);
+            }
+            return key;
+        }
+
+        // a quad is turned if it is not split into (a, b, c) and (c, b, d)
+        void set_turned(QuadGrid &grid, const std::vector<unsigned int> &members) const
+        {
+            std::set<std::vector<unsigned int> > keys;
+            for (size_t m = 0; m < members.size(); m++)
+            {
+                keys.insert(winding_key(triangles[members[m]].v[0], triangles[members[m]].v[1], triangles[members[m]].v[2]));
+            }
+
+            grid.turned.assign(grid.height() - 1, std::vector<bool>(grid.width() - 1, false));
+            for (unsigned int i = 0; i + 1 < grid.height(); i++)
+            {
+                for (unsigned int j = 0; j + 1 < grid.width(); j++)
+                {
+                    grid.turned[i][j] = keys.count(winding_key(grid.rows[i][j], grid.rows[i][j + 1], grid.rows[i + 1][j])) == 0;
+                }
+            }
+        }
+
+        void grow(QuadGrid &grid, std::vector<unsigned int> &members, unsigned int max_size)
+        {
+            bool grown = true;
+            while (grown)
+            {
+                grown = false;
+
+                if (grid.width() < max_size)
+                {
+                    grid.rotate_clockwise();
+                    grown |= extend_down(grid, members);
+                    grid.rotate_counterclockwise();
+                }
+                if (grid.height() < max_size)
+                {
+                    grown |= extend_down(grid, members);
+                }
+                if (grid.width() < max_size)
+                {
+                    grid.rotate_counterclockwise();
+                    grown |= extend_down(grid, members);
+                    grid.rotate_clockwise();
+                }
+                if (grid.height() < max_size)
+                {
+                    grid.rotate_half();
+                    grown |= extend_down(grid, members);
+                    grid.rotate_half();
+                }
+            }
+        }
+
+        struct QuadOption
+        {
+            unsigned int c, d;   // new corners below a and b
+            unsigned int t1, t2; // its triangles
+        };
+
+        // possible quads below the edge a -> b: the triangle with a -> b is (a, b, c) of a quad
+        // split the default way, or (d, a, b) of a turned quad
+        void quad_options(unsigned int a, unsigned int b, std::vector<QuadOption> &options) const
+        {
+            unsigned int t1 = find(a, b);
+            if (t1 == NONE)
+            {
+                return;
+            }
+            unsigned int x = third(t1, a, b);
+
+            QuadOption option;
+            option.t1 = t1;
+
+            // default: (a, b, x) + (x, b, d)
+            option.t2 = find(x, b, t1);
+            if (option.t2 != NONE)
+            {
+                option.c = x;
+                option.d = third(option.t2, x, b);
+                if (option.d != a)
+                {
+                    options.push_back(option);
+                }
+            }
+
+            // turned: (x, a, b) + (a, x, c)
+            option.t2 = find(a, x, t1);
+            if (option.t2 != NONE)
+            {
+                option.d = x;
+                option.c = third(option.t2, a, x);
+                if (option.c != b)
+                {
+                    options.push_back(option);
+                }
+            }
+        }
+
+        // adds a row below the grid if every quad of it exists and neighbouring quads share corners
+        bool extend_down(QuadGrid &grid, std::vector<unsigned int> &members)
+        {
+            const std::vector<unsigned int> &bottom = grid.rows.back();
+            unsigned int quads = bottom.size() - 1;
+
+            std::vector<std::vector<QuadOption> > options(quads);
+            for (unsigned int j = 0; j < quads; j++)
+            {
+                quad_options(bottom[j], bottom[j + 1], options[j]);
+                if (options[j].empty())
+                {
+                    return false;
+                }
+            }
+
+            // depth first search for a consistent choice (default splits are tried first)
+            std::vector<unsigned int> choice(quads, 0);
+            unsigned int j = 0;
+            while (true)
+            {
+                if (choice[j] >= options[j].size())
+                {
+                    if (j == 0)
+                    {
+                        return false;
+                    }
+                    choice[j] = 0;
+                    j--;
+                    choice[j]++;
+                    continue;
+                }
+
+                const QuadOption &option = options[j][choice[j]];
+                bool fits = (j == 0) || (options[j - 1][choice[j - 1]].d == option.c);
+                for (unsigned int k = 0; k < j && fits; k++)
+                {
+                    const QuadOption &other = options[k][choice[k]];
+                    fits = other.t1 != option.t1 && other.t1 != option.t2 && other.t2 != option.t1 && other.t2 != option.t2;
+                }
+                if (!fits)
+                {
+                    choice[j]++;
+                    continue;
+                }
+
+                if (j + 1 == quads)
+                {
+                    break;
+                }
+                j++;
+            }
+
+            std::vector<unsigned int> row;
+            for (j = 0; j < quads; j++)
+            {
+                const QuadOption &option = options[j][choice[j]];
+                used[option.t1] = used[option.t2] = true;
+                members.push_back(option.t1);
+                members.push_back(option.t2);
+                row.push_back(option.c);
+            }
+            row.push_back(options[quads - 1][choice[quads - 1]].d);
+            grid.rows.push_back(row);
+            return true;
+        }
+    };
+
 
     ////////////////////////////////////////////////////////////////
     // Removal of T-junction vertices
@@ -1237,13 +1857,114 @@ namespace
     // Output
     ////////////////////////////////////////////////////////////////
 
+    ////////////////////////////////////////////////////////////////
+    // Lightmap sample size
+    ////////////////////////////////////////////////////////////////
+    //
+    // The 6th value of a patchTerrainDef3 header is the lightmap sample size of the patch in world
+    // units per texel (0: the compiler's -samplesize). The original maps use large values for
+    // background terrain (e.g. 512 for tree cards in mp_foy); without them a decompiled map needs
+    // far more lightmap space than the compiler has (MAX_MAP_LIGHTING). The size is measured from
+    // the lightmap coordinates of the draw vertices (texels of a 512 x 512 lightmap).
+
+    inline bool vertex_lightmap(const DrawVertex1 &vertex, double &u, double &v)
+    {
+        u = vertex.lightmap[0] * 512.0;
+        v = vertex.lightmap[1] * 512.0;
+        return true;
+    }
+
+    inline bool vertex_lightmap(const DrawVertex2 &, double &, double &)
+    {
+        return false; // not used for CoD2+ maps
+    }
+
+    // median of world units per lightmap texel over the edges of a soup's triangles (0: unknown)
     template <typename DrawVertex>
-    void write_strip_patch(FILE *output, const DrawVertex *vertices, const QuadStrip &strip, const char *material, unsigned int contents, const Settings &settings, const Position &origin)
+    double soup_sample_size(BSP_Handle *bsp, const TriangleSoup &soup)
+    {
+        const DrawVertex *vertices = bsp->array<DrawVertex>(DRAWVERTICES);
+        const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
+        unsigned int vertex_count = bsp->size(DRAWVERTICES);
+
+        std::vector<double> ratios;
+        for (unsigned int i = 0; i < soup.triangle_length / 3; i++)
+        {
+            unsigned int t = (soup.triangle_offset / 3) + i;
+            if (t >= bsp->size(DRAWINDICES))
+            {
+                break;
+            }
+            for (int e = 0; e < 3; e++)
+            {
+                unsigned int a = soup.vertex_offset + indices[t].vertex[e], b = soup.vertex_offset + indices[t].vertex[(e + 1) % 3];
+                double ua, va, ub, vb;
+                if (a >= vertex_count || b >= vertex_count || !vertex_lightmap(vertices[a], ua, va) || !vertex_lightmap(vertices[b], ub, vb))
+                {
+                    continue;
+                }
+                double world = (vertex_position(vertices[a]) - vertex_position(vertices[b])).length();
+                double texels = sqrt(((ua - ub) * (ua - ub)) + ((va - vb) * (va - vb)));
+                if (world > 32.0 && texels > 0.25)
+                {
+                    ratios.push_back(world / texels);
+                }
+            }
+        }
+        if (ratios.empty())
+        {
+            return 0.0;
+        }
+        std::nth_element(ratios.begin(), ratios.begin() + ratios.size() / 2, ratios.end());
+        return ratios[ratios.size() / 2];
+    }
+
+    // the most common sample size of all soups (weighted by triangles), i.e. the -samplesize the
+    // map was compiled with
+    template <typename DrawVertex>
+    double map_sample_size(BSP_Handle *bsp)
+    {
+        std::map<unsigned int, unsigned int> histogram;
+        const TriangleSoup *soups = bsp->array<TriangleSoup>(TRIANGLESOUPS);
+        for (unsigned int s = 0; s < bsp->size(TRIANGLESOUPS); s++)
+        {
+            double size = soup_sample_size<DrawVertex>(bsp, soups[s]);
+            if (size > 0.0)
+            {
+                histogram[(unsigned int) (size / 8.0 + 0.5) * 8] += soups[s].triangle_length / 3;
+            }
+        }
+        unsigned int best = 0, count = 0;
+        for (std::map<unsigned int, unsigned int>::const_iterator it = histogram.begin(); it != histogram.end(); ++it)
+        {
+            if (it->second > count)
+            {
+                best = it->first;
+                count = it->second;
+            }
+        }
+        return best;
+    }
+
+    // the sample size to write for a soup: only where it is clearly coarser than the map's
+    template <typename DrawVertex>
+    unsigned int patch_sample_size(BSP_Handle *bsp, const TriangleSoup &soup, double map_size)
+    {
+        double size = soup_sample_size<DrawVertex>(bsp, soup);
+        if (map_size <= 0.0 || size < 2.0 * map_size)
+        {
+            return 0;
+        }
+        return (unsigned int) (size / 8.0 + 0.5) * 8;
+    }
+
+    template <typename DrawVertex>
+    void write_strip_patch(FILE *output, const DrawVertex *vertices, const QuadStrip &strip, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin)
     {
         std::string name = map_texture_name(material, settings, settings.caulk_triangles);
         unsigned int columns = strip.top.size();
 
-        fprintf(output, " {\n  patchTerrainDef3\n  {\n   %s\n   ( 2 %u %u 0 0 0 8 )\n(\n", name.c_str(), columns, contents);
+        fprintf(output, " {\n  patchTerrainDef3\n  {\n   %s\n   ( 2 %u %u 0 0 %u 8 )\n(\n", name.c_str(), columns, contents, lightmap_sample_size);
 
         fprintf(output, "(");
         for (unsigned int c = 0; c < columns; c++)
@@ -1256,6 +1977,53 @@ namespace
             write_vertex(output, vertices[strip.bottom[c]], settings, false, origin);
         }
         fprintf(output, " )\n)\n  }\n }\n");
+    }
+
+    template <typename DrawVertex>
+    void write_grid_patch(FILE *output, const DrawVertex *vertices, const QuadGrid &grid, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin)
+    {
+        std::string name = map_texture_name(material, settings, settings.caulk_triangles);
+
+        fprintf(output, " {\n  patchTerrainDef3\n  {\n   %s\n   ( %u %u %u 0 0 %u 8 )\n(\n", name.c_str(), grid.height(), grid.width(), contents, lightmap_sample_size);
+        for (unsigned int i = 0; i < grid.height(); i++)
+        {
+            fprintf(output, "(");
+            for (unsigned int j = 0; j < grid.width(); j++)
+            {
+                bool turned = i + 1 < grid.height() && j + 1 < grid.width() && grid.turned[i][j];
+                write_vertex(output, vertices[grid.rows[i][j]], settings, turned, origin);
+            }
+            fprintf(output, " )\n");
+        }
+        fprintf(output, ")\n  }\n }\n");
+    }
+
+    // CoD1 terrain patches for a set of triangles: whole quad grids first, the remaining triangles
+    // (single ones, irregular areas) as strips. Small grids are left to the strips: with fan steps
+    // those chain irregular meshes (simplified boulders) into fewer patches than 1 x 1 grids would.
+    template <typename DrawVertex>
+    void write_patches(FILE *output, const DrawVertex *vertices, const std::vector<IndexedTriangle> &triangles, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin)
+    {
+        std::vector<QuadGrid> grids;
+        std::vector<IndexedTriangle> rest;
+        std::vector<Vector> normals;
+        for (size_t i = 0; i < triangles.size(); i++)
+        {
+            Position p0 = vertex_position(vertices[triangles[i].v[0]]);
+            normals.push_back(cross(vertex_position(vertices[triangles[i].v[1]]) - p0, vertex_position(vertices[triangles[i].v[2]]) - p0));
+        }
+        GridBuilder(triangles, normals).build(MAX_PATCH_SIZE, MIN_GRID_QUADS, grids, rest);
+        for (size_t i = 0; i < grids.size(); i++)
+        {
+            write_grid_patch(output, vertices, grids[i], material, contents, lightmap_sample_size, settings, origin);
+        }
+
+        std::vector<QuadStrip> strips;
+        StripBuilder(rest).build(MAX_PATCH_SIZE, strips);
+        for (size_t i = 0; i < strips.size(); i++)
+        {
+            write_strip_patch(output, vertices, strips[i], material, contents, lightmap_sample_size, settings, origin);
+        }
     }
 
     template <typename DrawVertex>
@@ -1287,7 +2055,7 @@ namespace
     }
 
     template <typename DrawVertex>
-    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const Position &origin, unsigned int &written, unsigned int &skipped)
+    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const Position &origin, unsigned int &written, unsigned int &skipped)
     {
         const DrawVertex *vertices = bsp->array<DrawVertex>(DRAWVERTICES);
         const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
@@ -1295,6 +2063,7 @@ namespace
 
         unsigned int vertex_count = bsp->size(DRAWVERTICES);
         unsigned int triangle_count = bsp->size(DRAWINDICES);
+        double map_size = (settings.map_version == 1) ? map_sample_size<DrawVertex>(bsp) : 0.0;
 
         for (unsigned int s = model.trianglesoups_offset; s < model.trianglesoups_offset + model.trianglesoups_size && s < bsp->size(TRIANGLESOUPS); s++)
         {
@@ -1305,6 +2074,7 @@ namespace
             }
 
             const char *material = material_name(bsp, soup.material_id);
+            unsigned int lightmap_sample_size = (settings.map_version == 1) ? patch_sample_size<DrawVertex>(bsp, soup, map_size) : 0;
 
             // vertices are split where normals differ; those are not written, so vertices which only
             // differ in their normal are welded to get longer strips (fewer patches)
@@ -1362,11 +2132,24 @@ namespace
 
             if (settings.map_version == 1)
             {
-                std::vector<QuadStrip> strips;
-                StripBuilder(triangles).build(MAX_STRIP_COLUMNS, strips);
-                for (size_t i = 0; i < strips.size(); i++)
+                // triangles which did not collide in the original are written as separate,
+                // non-colliding patches
+                unsigned int contents = material_contents(bsp, soup.material_id);
+                std::vector<IndexedTriangle> groups[2]; // colliding, non-colliding
+                for (size_t i = 0; i < triangles.size(); i++)
                 {
-                    write_strip_patch(output, vertices, strips[i], material, material_contents(bsp, soup.material_id), settings, origin);
+                    Position position[3];
+                    for (int v = 0; v < 3; v++)
+                    {
+                        position[v] = vertex_position(vertices[triangles[i].v[v]]);
+                    }
+                    bool solid = !collision.available || collision.collides(position, soup.material_id, bsp);
+                    groups[solid ? 0 : 1].push_back(triangles[i]);
+                }
+
+                for (int g = 0; g < 2; g++)
+                {
+                    write_patches(output, vertices, groups[g], material, g ? (contents | CONTENTS_NONCOLLIDING) : contents, lightmap_sample_size, settings, origin);
                 }
             }
             else
@@ -1503,6 +2286,13 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
 
     std::vector<BrushPlane> planes;
 
+    // collision surfaces of the solid patches (CoD1), shared by all models
+    CollisionLookup collision;
+    if (settings.map_version == 1)
+    {
+        collision.build(bsp);
+    }
+
     for (unsigned int m = 0; m < model_count; m++)
     {
         const Model &model = models[m];
@@ -1633,11 +2423,11 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         {
             if (bsp->cod_version == 1)
             {
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, origin, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, origin, triangles_written, triangles_skipped);
             }
             else if (bsp->cod_version == 2)
             {
-                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, origin, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, origin, triangles_written, triangles_skipped);
             }
         }
 

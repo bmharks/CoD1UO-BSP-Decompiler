@@ -41,11 +41,26 @@ Several problems in the generated .map, each one fatal for q3map:
 
 - Every draw triangle was written as its own terrain patch. That is over 100k
   patches for a map like mp_foy, past q3map's limit (MAX_MAP_DRAW_SURFS).
-  Triangles are now welded and joined into 2-row patchTerrainDef3 quad strips.
-  The "turned" vertex flag picks the diagonal, so each original triangle is
-  kept exactly. A lone triangle at the end of a strip becomes a quad with a
-  collapsed corner. q3map drops the degenerate half. Do not close it with a
-  midpoint vertex: that makes a T-junction q3map cannot merge.
+  Triangles are now welded and joined into patchTerrainDef3 patches (see
+  "How terrain patches are rebuilt" below). Every original triangle is kept
+  exactly, with its winding.
+
+- Every patch was solid. q3map puts each solid patch into a fixed-size
+  collision table (MAX_MAP_PATCHCOLLIDES), which training and truckride
+  overflowed. In the original compile many patches did not collide at all
+  (the maps use clip brushes instead): e.g. the truckride tunnel concrete has
+  4542 draw triangles and 2 collision triangles. The BSP keeps the collision
+  surfaces of the solid patches, so each triangle is now tested against them.
+  Triangles that did not collide go into separate patches with content flag 4,
+  which q3map compiles as drawn but not colliding (CollisionLookup in
+  src/map.cpp).
+
+- Lightmap space overflowed (MAX_MAP_LIGHTING) on airfield, stalingrad and
+  others. The original compile gave coarse lightmaps to background terrain.
+  The lightmap texel size of each soup is measured from its lightmap
+  coordinates, and patches much coarser than the rest of the map get it as
+  their sample size (6th value of the patch header, world units per texel,
+  0 = default; MP_FOY.MAP uses 512 for its background terrain).
 
 - Brush faces are also stored as draw triangles, so they were written twice:
   once as brushes, once as patches. Triangles that lie on a face of a brush
@@ -104,6 +119,45 @@ Several problems in the generated .map, each one fatal for q3map:
   8x8x8 common/origin brush is written back.
 
 
+How terrain patches are rebuilt
+-------------------------------
+
+The compiler stores terrain and curves as triangle soups, in no useful order:
+only 1-2 % of the triangles still follow the grid order of the source patch.
+The patches are therefore rebuilt from the mesh, per soup:
+
+1. Quad grids (GridBuilder): starting at border triangles, a quad is two
+   triangles sharing an edge. A grid grows by whole rows and columns while
+   every quad of the new row exists and shares its corners with the grid.
+   Rows above and columns to the left are added by rotating the grid, which
+   keeps the winding. Front and back faces of double-sided geometry are never
+   paired (the triangle normals must point the same way). Grids with fewer
+   than 4 quads (MIN_GRID_QUADS) are left to step 2.
+2. Strips (StripBuilder): the rest becomes 2-row strips. Where the next
+   triangle has no partner, the strip takes a "fan step": a quad with one
+   corner repeated. Its second triangle repeats a vertex and is dropped by
+   q3map, and its edges are edges of the real triangle, so nothing new is
+   connected. This chains irregular meshes, such as the compiler-simplified
+   boulders, into fewer patches than single quads would.
+
+The patch header is ( rows columns contents 0 0 lightmap_sample_size 8 ). Quad
+(i, j) has the corners a = V[i][j], b = V[i][j+1], c = V[i+1][j],
+d = V[i+1][j+1] and is split into (a, b, c) + (c, b, d), or, with the "turned"
+flag of V[i][j], into (a, d, c) + (d, a, b). The UO q3map accepts up to 32
+rows and columns; 16 is used (the original maps use up to 15, and 32 saved
+only 0.5 % of the patches).
+
+Do not pack unconnected pieces into one patch (joined by degenerate quads).
+q3map merges coplanar terrain into polygons, bridges the gaps and adds area
+that was not there (+24 % on rocket).
+
+Results on four maps (patches before -> after grids, fan steps, MIN_GRID_QUADS;
+every triangle kept, checked by comparing the q3map triangulation):
+mp_harbor 2117 -> 1748, ship 7674 -> 6267, training 12639 -> 12021,
+rocket 8428 -> 7433. Still far more than the original source maps: the
+compiler simplifies and splits the grids, so most of them cannot be recovered.
+
+
 Remaining differences (mp_foy, original vs. recompiled)
 -------------------------------------------------------
 
@@ -136,11 +190,14 @@ Limitations
   it fails, even on the original map.
 - Only CoD1 / UO output (map_version 1) was tested. The CoD2+ output (mesh
   triangles, map_version 2-5) is unchanged in format and untested.
-- Terrain and curves are written as 2-row patchTerrainDef3 strips, mostly a
-  single quad each. The original source maps use larger grids, and curve
-  patches (patchDef5) for things like pipes and trims. The compiler reorders
-  the triangles, so the grids cannot be read back from the soups' vertex
-  order. Many small patches are behind most of the remaining failures below.
+- Terrain and curves are written as patchTerrainDef3 grids and strips, still
+  3-4 times as many patches as the original. The original source maps use
+  larger grids, and curve patches (patchDef5) for things like pipes and trims.
+  The curve control points are in the BSP (collision lump, see below) but are
+  not used to write patchDef5 curves yet; that would also restore the curves'
+  lightmaps and LOD.
+- Visual-only brushes (not colliding, e.g. 5257 stair risers in training) are
+  not in the brush lump at all; they come back as terrain patches.
 - The Windows Code::Blocks project was not rebuilt. src/settings.cpp now
   includes <lua/lua.h>, or <lua.h> when that is missing; check the Lua include
   path. A Makefile for Linux builds to bin/bsp_decompiler.
@@ -168,9 +225,23 @@ Other things worth knowing
   decompiler to read the collmaps and skip the matching brushes. There is no
   fixed place for these brushes in the BSP: they are first in the brush list
   on some maps and mixed in on others.
-- Very large maps (tankdrivecountry) need "-blocksize 0" on the q3map command
-  line. Otherwise q3map cuts the world into 1024 unit blocks, and the vis data
-  overflows (MAX_MAP_VISIBILITY). A worldspawn key does not work.
+- Use "-blocksize 0" on the q3map command line. Otherwise q3map cuts the
+  world into 1024 unit blocks, and on large maps the vis data overflows
+  (MAX_MAP_VISIBILITY: tankdrivecountry, powcamp, mp_chateau) or a cell gets
+  too many windings (MAX_WINDINGS_PER_CELL). A worldspawn key does not work.
+  One map (dawnville) fails only with it; see the test results.
+- CoD1 patch collision lumps (BSP lumps 24-26, now read by the BSP library):
+  lump 24 has 16 byte entries (material u16, flags u16, a u16, b u16,
+  c u32, d u32). Flags 1 is terrain: a vertices from c in lump 25 (3 floats),
+  b indices from d in lump 26 (u16, relative to c). Flags 0 is a curve: an
+  a x b grid of bezier control points from d in lump 25, row by row (rows of
+  a points). There is one entry per solid patch, so the count shows how many
+  patches the original source had collide.
+- q3map merges coplanar terrain with the same shader across patches (tested:
+  two separate one-quad patches come out as one 2-triangle surface). This is
+  why "triangulation failed" depends on how triangles are grouped into
+  patches: the greedy merge follows the patch order, and small changes move
+  the failure from one map to another.
 - The mod tools contain MP_FOY.MAP, the original source of mp_foy. It is the
   best reference for the source format: patch headers carry full content flags
   (e.g. 134217732), brush sides carry 0 or 134217728 in the contents column.
@@ -188,26 +259,33 @@ Test results: all CoD1 maps (Dec 2026)
 
 All 43 BSPs from the CoD1 main .pk3 files (27 single player, 16 multiplayer),
 with the real shaders and collmaps loaded. Command: q3map -game uo
--samplesize 32, then q3map -vis -fast.
+-samplesize 32 -blocksize 0, then q3map -vis -fast.
 
 - Decompile: 43 of 43.
-- q3map BSP: 33 of 43. All 16 multiplayer maps compile.
-- vis: 30 of 43. All multiplayer maps except mp_chateau (too many vis
-  clusters).
+- q3map BSP and vis: 37 of 43. All 16 multiplayer maps.
 
-Still failing:
+Still failing, all with "triangulation failed" (q3map's merged coplanar
+terrain polygons; see "q3map merges coplanar terrain" above):
 
-  triangulation failed    carride, chateau, sewer, ship, training
-                          (thin curved pieces such as pipes and trims; the
-                          original source has them as curve patches)
-  MAX_MAP_LIGHTING        airfield, dam, stalingrad, truckride
-                          (too many small patches; each gets its own
-                          lightmap block, -samplesize 64 does not help)
-  MAX_MAP_PATCHCOLLIDES   rocket (too many patches)
-  vis MAX_MAP_VISIBILITY  mp_chateau, powcamp: too many vis clusters, cause
-                          not yet found; tankdrivecountry passes with
-                          -blocksize 0
+  carride, chateau, dam, sewer   fail with and without -blocksize 0
+  factory                        passed before the grid changes; splitting the
+                                 one patch q3map complains about into single
+                                 quads makes it compile
+  dawnville                      passes without -blocksize 0
 
-Where checked, multiplayer maps recompile closely, e.g. mp_harbor: 10 / 10
-models, 298 / 298 entities, 100.0 % of the drawn area.
+The failing polygons are slivers: nearly collinear points on thin, nearly flat
+pieces (ledges, trims), often with vertices q3map added itself (BSP splits).
+A larger sliver filter does not help; it only moves the failure.
 
+Earlier failures and what fixed them:
+
+  MAX_MAP_LIGHTING        airfield, stalingrad: lightmap sample sizes
+  MAX_MAP_PATCHCOLLIDES   rocket, truckride, training: larger patches and
+                          non-colliding patches
+  MAX_MAP_VISIBILITY      mp_chateau, powcamp, tankdrivecountry: -blocksize 0
+  triangulation failed    ship: larger patches
+
+Patch collision entries are still 3-4 times the original (rocket 7019 /
+2188, ship 6059 / 1488, truckride 5174 / 1662), because the patches are
+smaller. Where checked, multiplayer maps recompile closely, e.g. mp_harbor:
+10 / 10 models, 298 / 298 entities, 100.0 % of the drawn area.
