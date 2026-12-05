@@ -17,7 +17,7 @@ namespace BSP
 
         // opening input file
         FILE *input;
-        input = fopen(filename.c_str(), "rb+");
+        input = fopen(filename.c_str(), "rb");
         if (!input)
         {
             printf("ERROR: Could not open input BSP file `%s'.\n", filename.c_str());

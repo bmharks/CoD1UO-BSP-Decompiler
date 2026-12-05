@@ -32,10 +32,10 @@ void write_vertex(FILE *output, double x, double y, double z);
 // returns the texture name as it has to be written in a map of settings.map_version
 std::string map_texture_name(const char *texture, const Settings &settings, bool caulk);
 
-// contents: content flags of the side's material; CONTENTS_DETAIL is written for CoD1 maps
+// contents: content flags of the side's material, written for CoD1 maps; q3map uses them
+// instead of the shader's (detail, non-solid structural brushes, ...)
 void write_brush(FILE *output, Position position1, Position position2, Position position3, const char *texture, const Settings &settings, unsigned int contents = 0);
 
-#define CONTENTS_DETAIL 0x8000000
 
 void push_if_unique(std::vector<Position> &positions, const Position &position);
 

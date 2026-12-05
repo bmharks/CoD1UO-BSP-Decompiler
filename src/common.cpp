@@ -227,13 +227,14 @@ void write_brush(FILE *output, Position position1, Position position2, Position 
     }
     else
     {
-        // detail brushes do not split the BSP tree (cells / portals), structural ones do
+        // the original content flags: detail brushes do not split the BSP tree, and some
+        // structural brushes are not solid, which keeps the number of vis clusters down
         fprintf(output, " ( %s %s %s ) ( %s %s %s ) ( %s %s %s ) %s 0 0 0 1 1 %u 0 0 0\n",
             p[0].c_str(), p[1].c_str(), p[2].c_str(),
             p[3].c_str(), p[4].c_str(), p[5].c_str(),
             p[6].c_str(), p[7].c_str(), p[8].c_str(),
             name.c_str(),
-            contents & CONTENTS_DETAIL
+            contents
         );
     }
 }

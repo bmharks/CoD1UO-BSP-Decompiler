@@ -374,6 +374,19 @@ namespace
         return "textures/common/caulk";
     }
 
+    // texture of a brush side as it has to be written: the materials store the contents of the
+    // whole brush, and trigger sides of solid structural brushes (as found in chateau) acted like
+    // caulk when the map was compiled, but the current trigger shader makes the brush non-solid
+    const char *brush_side_texture(BSP_Handle *bsp, unsigned int material_id)
+    {
+        const char *name = material_name(bsp, material_id);
+        if (strcmp(name, "textures/common/trigger") == 0 && !(material_contents(bsp, material_id) & 0x28000000))
+        {
+            return "textures/common/caulk";
+        }
+        return name;
+    }
+
     Position entity_origin(const Entity *entity)
     {
         Position origin(0.0, 0.0, 0.0);
@@ -852,8 +865,11 @@ namespace
         return attributes;
     }
 
-    const double TJ_NORMAL_EPSILON = 0.99999; // dot product of the normals of coplanar triangles
-    const double TJ_LINE_EPSILON = 0.01;      // distance of a vertex to a straight border
+    const double TJ_PLANE_EPSILON = 0.2;      // distance of a vertex to the plane of a flat area (draw vertices are rounded)
+    const double TJ_FACING_EPSILON = 0.5;     // min. dot product of the normal of a new triangle and the area's normal
+    const double TJ_LINE_EPSILON = 0.3;       // distance of a vertex to a straight border (draw vertices are rounded)
+    const double TJ_OUTSIDE_EPSILON = 0.01;   // barycentric tolerance for samples just outside a border moved by a collapse
+    const double SLIVER_HEIGHT = 0.1;         // triangles thinner than this are not written
     const double TJ_MIN_AREA = 0.01;          // twice the area of the smallest triangle created
     const double TJ_ST_EPSILON = 0.001;       // allowed change of interpolated texture coordinates
     const double TJ_COLOR_EPSILON = 1.0;      // allowed change of interpolated colours (0-255)
@@ -954,6 +970,11 @@ namespace
         // interpolated attributes at (x, y) if the point lies in one of the triangles
         bool interpolate(const std::vector<IndexedTriangle> &mesh, int drop, double x, double y, std::vector<double> &result) const
         {
+            return interpolate(mesh, drop, x, y, result, -1e-6) || interpolate(mesh, drop, x, y, result, -TJ_OUTSIDE_EPSILON);
+        }
+
+        bool interpolate(const std::vector<IndexedTriangle> &mesh, int drop, double x, double y, std::vector<double> &result, double tolerance) const
+        {
             for (size_t t = 0; t < mesh.size(); t++)
             {
                 double tx[3], ty[3];
@@ -970,7 +991,7 @@ namespace
                 double b1 = ((px * (ty[2] - ty[0])) - ((tx[2] - tx[0]) * py)) / det;
                 double b2 = (((tx[1] - tx[0]) * py) - (px * (ty[1] - ty[0]))) / det;
                 double b0 = 1.0 - b1 - b2;
-                if (b0 < -1e-6 || b1 < -1e-6 || b2 < -1e-6)
+                if (b0 < tolerance || b1 < tolerance || b2 < tolerance)
                 {
                     continue;
                 }
@@ -1056,15 +1077,32 @@ namespace
                 return false;
             }
 
-            // all triangles around the vertex must lie in one plane, facing the same way
+            // all triangles around the vertex must lie in one plane (the plane of the largest one,
+            // draw vertices are rounded) and face the same way
             Vector normal = triangle_cross(triangles[fan[0]]);
-            normal /= normal.length();
             for (size_t i = 1; i < fan.size(); i++)
             {
                 Vector n = triangle_cross(triangles[fan[i]]);
-                if (dot(n / n.length(), normal) < TJ_NORMAL_EPSILON)
+                if (n.length() > normal.length())
+                {
+                    normal = n;
+                }
+            }
+            normal /= normal.length();
+            double distance = dot(position(v), normal);
+            for (size_t i = 0; i < fan.size(); i++)
+            {
+                Vector n = triangle_cross(triangles[fan[i]]);
+                if (dot(n, normal) <= 0.0)
                 {
                     return false;
+                }
+                for (int k = 0; k < 3; k++)
+                {
+                    if (fabs(dot(position(triangles[fan[i]].v[k]), normal) - distance) > TJ_PLANE_EPSILON)
+                    {
+                        return false;
+                    }
                 }
             }
 
@@ -1155,7 +1193,7 @@ namespace
                     }
                     Vector n = triangle_cross(triangle);
                     double area = n.length();
-                    if (area < TJ_MIN_AREA || dot(n / area, normal) < TJ_NORMAL_EPSILON)
+                    if (area < TJ_MIN_AREA || dot(n / area, normal) < TJ_FACING_EPSILON)
                     {
                         valid = false;
                     }
@@ -1205,7 +1243,7 @@ namespace
         std::string name = map_texture_name(material, settings, settings.caulk_triangles);
         unsigned int columns = strip.top.size();
 
-        fprintf(output, " {\n  patchTerrainDef3\n  {\n   %s\n   ( 2 %u %u 0 0 0 8 )\n(\n", name.c_str(), columns, contents & CONTENTS_DETAIL);
+        fprintf(output, " {\n  patchTerrainDef3\n  {\n   %s\n   ( 2 %u %u 0 0 0 8 )\n(\n", name.c_str(), columns, contents);
 
         fprintf(output, "(");
         for (unsigned int c = 0; c < columns; c++)
@@ -1301,8 +1339,11 @@ namespace
                     continue;
                 }
 
-                // q3map aborts on degenerate (point or line) terrain triangles; they are invisible anyway
-                if (cross(position[1] - position[0], position[2] - position[0]).length() < 0.001)
+                // q3map aborts on degenerate (point or line) terrain triangles and fails to triangulate
+                // merged polygons with slivers; they are invisible anyway
+                double area = cross(position[1] - position[0], position[2] - position[0]).length();
+                double longest = std::max((position[1] - position[0]).length(), std::max((position[2] - position[1]).length(), (position[0] - position[2]).length()));
+                if (area < 0.001 || area / longest < SLIVER_HEIGHT)
                 {
                     continue;
                 }
@@ -1555,7 +1596,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
 
                 for (size_t i = 0; i < side_materials.size(); i++)
                 {
-                    write_brush(output, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], material_name(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]));
+                    write_brush(output, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]));
                 }
 
                 fprintf(output, "}\n");

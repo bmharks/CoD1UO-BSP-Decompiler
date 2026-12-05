@@ -64,9 +64,21 @@ Several problems in the generated .map, each one fatal for q3map:
 - Zero-area terrain triangles make q3map abort (DeriveTextureVectors). They
   are skipped.
 
-- The detail content flag (0x8000000) was not written, so every brush and patch
-  was structural. q3map then failed with MAX_WINDINGS_PER_CELL. The flag is now
-  taken from the material's content flags.
+- Content flags were not written. q3map then took them from the shaders
+  alone: every brush and patch was structural (MAX_WINDINGS_PER_CELL), and
+  brushes that were compiled as non-solid became solid. In tankdrivetown that
+  multiplied the BSP leaves by 9 and overflowed the vis data. The full content
+  flags of each side's material are now written: in the contents column of
+  brush sides, and in the patch header. q3map combines them with the shader's.
+
+- The materials in the BSP store the contents of the whole brush, so a
+  side's material name does not always say what the face did. In chateau,
+  common/trigger sides belong to solid structural brushes. The current trigger
+  shader would make those brushes non-solid, and the map leaked. Such sides
+  are now written as common/caulk (brush_side_texture in src/map.cpp).
+
+- The decompiler opened the BSP for reading and writing ("rb+"), so read-only
+  files (e.g. extracted from the .pk3 files) could not be opened. Now "rb".
 
 - The CoD1 draw vertex layout was wrong. It is: position[3], st[2],
   lightmap[2], normal[3], rgba. The colour bytes are R, G, B, A in memory.
@@ -79,7 +91,13 @@ Several problems in the generated .map, each one fatal for q3map:
   "triangulation failed!". These vertices are now removed by collapsing them
   into a neighbour (TJunctionRemover in src/map.cpp). A collapse is only done
   when the texture coordinates and colours, sampled over the area, stay the
-  same.
+  same. Draw vertices are rounded (to about 0.25 units), so "flat" and
+  "straight" are tested with a tolerance (0.2 units to the plane, 0.3 units to
+  a border line).
+
+- Sliver triangles (thinner than 0.1 units) also make q3map's merged polygons
+  fail to triangulate. They are not written; q3map closes the T-junctions they
+  leave.
 
 - Brush models are stored relative to their entity's "origin" key. The compiler
   removes the origin brush. Brush points are now offset by the origin, and an
@@ -118,7 +136,11 @@ Limitations
   it fails, even on the original map.
 - Only CoD1 / UO output (map_version 1) was tested. The CoD2+ output (mesh
   triangles, map_version 2-5) is unchanged in format and untested.
-- Only mp_foy was tested.
+- Terrain and curves are written as 2-row patchTerrainDef3 strips, mostly a
+  single quad each. The original source maps use larger grids, and curve
+  patches (patchDef5) for things like pipes and trims. The compiler reorders
+  the triangles, so the grids cannot be read back from the soups' vertex
+  order. Many small patches are behind most of the remaining failures below.
 - The Windows Code::Blocks project was not rebuilt. src/settings.cpp now
   includes <lua/lua.h>, or <lua.h> when that is missing; check the Lua include
   path. A Makefile for Linux builds to bin/bsp_decompiler.
@@ -138,12 +160,54 @@ Other things worth knowing
 - Shaders: the sky shader needs "surfaceparm nolightmap" or q3map fails with
   "Lightmap allocation failed". A portal shader without a valid portal causes
   "couldn't determine plane for portal".
-- Collision maps: q3map loads collmaps/<model>.map for every misc_model and
-  adds its brushes to the BSP. If the original BSP already contains those
-  brushes, the decompiled map holds them as world brushes. With the collmaps
-  installed, recompiling could then duplicate them. This was not checked; the
-  test had no collmaps.
+- Collision maps: q3map loads collmaps/<model>.map (from the .pk3 files) for
+  every misc_model and adds its brushes to the BSP. The original BSP already
+  contains them, and the decompiled map holds them as world brushes, so a
+  recompile has them twice. Confirmed on mp_harbor: 59 brushes duplicated.
+  This wastes some space but did not break a compile. Fixing it would need the
+  decompiler to read the collmaps and skip the matching brushes. There is no
+  fixed place for these brushes in the BSP: they are first in the brush list
+  on some maps and mixed in on others.
+- Very large maps (tankdrivecountry) need "-blocksize 0" on the q3map command
+  line. Otherwise q3map cuts the world into 1024 unit blocks, and the vis data
+  overflows (MAX_MAP_VISIBILITY). A worldspawn key does not work.
+- The mod tools contain MP_FOY.MAP, the original source of mp_foy. It is the
+  best reference for the source format: patch headers carry full content flags
+  (e.g. 134217732), brush sides carry 0 or 134217728 in the contents column.
+- Hint brushes come out with hint on all sides; the BSP does not keep which
+  sides were skip. On tankdrivetown this made no difference to the vis
+  clusters.
 - q3map prints many "tris with 2+ major axes; bad lighting likely" warnings and
   "vertices couldn't be merged because the textures point different ways".
   These do not stop the compile. They follow from texture alignment not being
   recovered and from steep terrain.
+
+
+Test results: all CoD1 maps (Dec 2026)
+--------------------------------------
+
+All 43 BSPs from the CoD1 main .pk3 files (27 single player, 16 multiplayer),
+with the real shaders and collmaps loaded. Command: q3map -game uo
+-samplesize 32, then q3map -vis -fast.
+
+- Decompile: 43 of 43.
+- q3map BSP: 33 of 43. All 16 multiplayer maps compile.
+- vis: 30 of 43. All multiplayer maps except mp_chateau (too many vis
+  clusters).
+
+Still failing:
+
+  triangulation failed    carride, chateau, sewer, ship, training
+                          (thin curved pieces such as pipes and trims; the
+                          original source has them as curve patches)
+  MAX_MAP_LIGHTING        airfield, dam, stalingrad, truckride
+                          (too many small patches; each gets its own
+                          lightmap block, -samplesize 64 does not help)
+  MAX_MAP_PATCHCOLLIDES   rocket (too many patches)
+  vis MAX_MAP_VISIBILITY  mp_chateau, powcamp: too many vis clusters, cause
+                          not yet found; tankdrivecountry passes with
+                          -blocksize 0
+
+Where checked, multiplayer maps recompile closely, e.g. mp_harbor: 10 / 10
+models, 298 / 298 entities, 100.0 % of the drawn area.
+
