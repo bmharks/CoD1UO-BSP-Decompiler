@@ -4,9 +4,21 @@
 
 extern "C"
 {
+    #if defined(__has_include)
+    #if __has_include(<lua/lua.h>)
     #include <lua/lua.h>
     #include <lua/lualib.h>
     #include <lua/lauxlib.h>
+    #else
+    #include <lua.h>
+    #include <lualib.h>
+    #include <lauxlib.h>
+    #endif
+    #else
+    #include <lua/lua.h>
+    #include <lua/lualib.h>
+    #include <lua/lauxlib.h>
+    #endif
 }
 
 int initialise_settings(Settings &settings, const char *filename)

@@ -1,0 +1,14 @@
+# game files and mod tools: copyrighted, never commit them
+paks/
+*.pk3
+coduo_tools.exe
+
+# build output (make)
+build/
+*.o
+*.d
+bin/bsp_decompiler
+
+# output of running the decompiler from bin/
+bin/data/
+bin/error.log

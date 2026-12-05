@@ -3,6 +3,8 @@
 
 #include <sstream>
 #include <string.h>
+#include <stdio.h>
+#include <math.h>
 
 std::string to_str(unsigned int number)
 {
@@ -21,58 +23,87 @@ int to_int(const std::string &text)
     return number;
 }
 
-void write_vertex(FILE *output, const BSP::DrawVertex1 &vertex, const Settings &settings)
+std::string format_number(double value)
 {
+    char buffer[64];
+    double rounded = floor(value + 0.5);
+    if (fabs(value - rounded) < 0.0005)
+    {
+        if (rounded == 0.0)
+        {
+            rounded = 0.0; // no "-0"
+        }
+        snprintf(buffer, sizeof(buffer), "%.0f", rounded);
+        return buffer;
+    }
+
+    snprintf(buffer, sizeof(buffer), "%.4f", value);
+    std::string text(buffer);
+    while (text[text.size() - 1] == '0')
+    {
+        text.erase(text.size() - 1);
+    }
+    if (text[text.size() - 1] == '.')
+    {
+        text.erase(text.size() - 1);
+    }
+    return text;
+}
+
+void write_vertex(FILE *output, const BSP::DrawVertex1 &vertex, const Settings &settings, bool turned, const Position &offset)
+{
+    // DrawVertex1::rgba holds the bytes R, G, B, A in memory (little endian)
+    unsigned int r = (vertex.rgba >> 0) & 0xff,
+                 g = (vertex.rgba >> 8) & 0xff,
+                 b = (vertex.rgba >> 16) & 0xff,
+                 a = (vertex.rgba >> 24) & 0xff;
+
+    std::string x = format_number(vertex.position[0] + offset.x),
+                y = format_number(vertex.position[1] + offset.y),
+                z = format_number(vertex.position[2] + offset.z);
+
     if (settings.map_version == 1)
     {
         fprintf(
             output,
-            " ( %g %g %g %g %g %u %u %u %u 0 )",
-            vertex.position[0],
-            vertex.position[1],
-            vertex.position[2],
-            vertex.unknown[0] * 1024,
-            vertex.unknown[1] * 1024,
-            (vertex.rgba & 0x0000ff00) >> 8, // B
-            (vertex.rgba & 0x00ff0000) >> 16, // G
-            (vertex.rgba & 0xff000000) >> 24, // R
-            (vertex.rgba & 0x000000ff) >> 0 // A
+            " ( %s %s %s %.6g %.6g %u %u %u %u %u )",
+            x.c_str(), y.c_str(), z.c_str(),
+            vertex.st[0],
+            vertex.st[1],
+            r, g, b, a,
+            turned ? 1 : 0
         );
     }
     else if (settings.map_version == 2)
     {
         fprintf(
             output,
-            "    v %g %g %g c %u %u %u %u t %g %g %g %g\n",
-            vertex.position[0],
-            vertex.position[1],
-            vertex.position[2],
-            (vertex.rgba & 0x0000ff00) >> 8, // B
-            (vertex.rgba & 0x00ff0000) >> 16, // G
-            (vertex.rgba & 0xff000000) >> 24, // R
-            (vertex.rgba & 0x000000ff) >> 0, // A
-            vertex.unknown[1] * 1024,
-            vertex.unknown[2] * 1024,
-            vertex.unknown[1] * 1024,
-            vertex.unknown[2] * 1024
+            "    v %s %s %s c %u %u %u %u t %.6g %.6g %.6g %.6g\n",
+            x.c_str(), y.c_str(), z.c_str(),
+            r, g, b, a,
+            vertex.st[0] * 1024,
+            vertex.st[1] * 1024,
+            vertex.st[0] * 1024,
+            vertex.st[1] * 1024
         );
     }
     else if (settings.map_version > 3)
     {
         fprintf(
             output,
-            "    v %g %g %g t %g %g\n",
-            vertex.position[0],
-            vertex.position[1],
-            vertex.position[2],
-            vertex.unknown[1] * 1024,
-            vertex.unknown[2] * 1024
+            "    v %s %s %s t %.6g %.6g\n",
+            x.c_str(), y.c_str(), z.c_str(),
+            vertex.st[0] * 1024,
+            vertex.st[1] * 1024
         );
     }
 }
 
-void write_vertex(FILE *output, const BSP::DrawVertex2 &vertex, const Settings &settings)
+void write_vertex(FILE *output, const BSP::DrawVertex2 &vertex, const Settings &settings, bool turned, const Position &offset)
 {
+    (void) turned;
+    (void) offset; // TODO: CoD2 brush model origins are not handled
+
     if (settings.map_version == 1)
     {
         fprintf(
@@ -134,48 +165,75 @@ void write_vertex(FILE *output, double x, double y, double z)
     );
 }
 
-void write_brush(FILE *output, Position position1, Position position2, Position position3, const char *texture, const Settings &settings)
+std::string map_texture_name(const char *texture, const Settings &settings, bool caulk)
+{
+    // CoD1 / CoD:UO materials are named "textures/<path>" in the BSP but "<path>" in a map,
+    // e.g. "textures/common/caulk" -> "common/caulk". The "common/" folder must be kept,
+    // otherwise q3map does not find the tool shaders (caulk, clip, portal, origin, ...).
+    if (settings.map_version == 1)
+    {
+        if (caulk)
+        {
+            return "common/caulk";
+        }
+        if (str_prefix("textures/", texture))
+        {
+            texture += strlen("textures/");
+        }
+        return texture;
+    }
+
+    // CoD2 and later name their tool materials without a folder (e.g. "caulk")
+    if (caulk)
+    {
+        return "caulk";
+    }
+    if (str_prefix("textures/common/", texture) && tool_texture(texture + strlen("textures/common/"), settings.map_version))
+    {
+        texture += strlen("textures/common/");
+    }
+    return texture;
+}
+
+void write_brush(FILE *output, Position position1, Position position2, Position position3, const char *texture, const Settings &settings, unsigned int contents)
 {
     bool is_tool = false;
     if (tool_texture(texture, settings.map_version))
     {
         is_tool = true;
     }
-    else if (str_prefix("textures/common/", texture))
+    else if (str_prefix("textures/common/", texture) && tool_texture(texture + strlen("textures/common/"), settings.map_version))
     {
-        texture += strlen("textures/common/");
-        if (tool_texture(texture, settings.map_version))
-        {
-            is_tool = true;
-        }
+        is_tool = true;
     }
 
-    if (settings.map_version == 1 && str_prefix("textures/", texture))
-    {
-        texture += strlen("textures/");
-    }
+    bool caulk = (settings.caulk_brushes && settings.caulk_tool_brushes) || (settings.caulk_brushes && !is_tool);
+    std::string name = map_texture_name(texture, settings, caulk);
 
-    if ((settings.caulk_brushes && settings.caulk_tool_brushes) || (settings.caulk_brushes && !is_tool))
-    {
-        texture = "caulk";
-    }
+    std::string p[9] = {
+        format_number(position1.x), format_number(position1.y), format_number(position1.z),
+        format_number(position2.x), format_number(position2.y), format_number(position2.z),
+        format_number(position3.x), format_number(position3.y), format_number(position3.z)
+    };
 
     if (settings.map_version > 1)
     {
-        fprintf(output, " ( %g %g %g ) ( %g %g %g ) ( %g %g %g ) %s 128 128 0 0 0 0 lightmap_gray 16384 16384 0 0 0 0\n",
-            position1.x, position1.y, position1.z,
-            position2.x, position2.y, position2.z,
-            position3.x, position3.y, position3.z,
-            texture
+        fprintf(output, " ( %s %s %s ) ( %s %s %s ) ( %s %s %s ) %s 128 128 0 0 0 0 lightmap_gray 16384 16384 0 0 0 0\n",
+            p[0].c_str(), p[1].c_str(), p[2].c_str(),
+            p[3].c_str(), p[4].c_str(), p[5].c_str(),
+            p[6].c_str(), p[7].c_str(), p[8].c_str(),
+            name.c_str()
         );
     }
     else
     {
-        fprintf(output, " ( %g %g %g ) ( %g %g %g ) ( %g %g %g ) %s 0 0 0 1 1 0 0 0 0\n",
-            position1.x, position1.y, position1.z,
-            position2.x, position2.y, position2.z,
-            position3.x, position3.y, position3.z,
-            texture
+        // detail brushes do not split the BSP tree (cells / portals), structural ones do
+        fprintf(output, " ( %s %s %s ) ( %s %s %s ) ( %s %s %s ) %s 0 0 0 1 1 %u 0 0 0\n",
+            p[0].c_str(), p[1].c_str(), p[2].c_str(),
+            p[3].c_str(), p[4].c_str(), p[5].c_str(),
+            p[6].c_str(), p[7].c_str(), p[8].c_str(),
+            name.c_str(),
+            contents & CONTENTS_DETAIL
         );
     }
 }

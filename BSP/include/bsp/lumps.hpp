@@ -143,14 +143,15 @@ namespace BSP
         virtual void write(FILE *output) const = 0;
     };*/
 
+    // CoD1 / CoD:UO draw vertex (44 bytes)
     struct DrawVertex1
     {
         float position[3];
+        float st[2];        // texture coordinates
+        float lightmap[2];  // lightmap coordinates
         float normal[3];
 
-        unsigned int rgba;
-
-        float unknown[4];
+        unsigned int rgba;  // bytes in memory: R, G, B, A
 
         void write(FILE *output) const;
     };

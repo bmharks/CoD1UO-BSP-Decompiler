@@ -9,7 +9,7 @@ export_bsp = 0			-- exports interpreted data of all lumps
 export_lumps = 0		-- exports interpreted data per lump
 
 map = 1					-- writes MAP file
-map_version = 5			-- MAP file format for either (CoD) 1, 2, 4 or 5; 0 defaults to BSP version
+map_version = 0			-- MAP file format for either (CoD) 1, 2, 4 or 5; 0 picks the format matching the BSP version
 map_layers = 1			-- enables layers
 map_brushes = 1 		-- appends brushes
 map_triangles = 1		-- appends all triangles stored as in the draw lumps
@@ -19,6 +19,6 @@ map_spawns = 1			-- appends spawns
 
 caulk_brushes = 0		-- makes all brushes caulk (except tool textures)
 caulk_tool_brushes = 0	-- makes all tool brushes caulk
-caulk_triangles = 1		-- makes all triangles caulk (except tool textures)
+caulk_triangles = 0		-- makes all triangles caulk (except tool textures)
 
 layer_split = 1

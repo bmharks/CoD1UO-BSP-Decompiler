@@ -20,11 +20,22 @@ struct Brushplane
 std::string to_str(unsigned int number);
 int to_int(const std::string &text);
 
-void write_vertex(FILE *output, const BSP::DrawVertex1 &vertex, const Settings &settings);
-void write_vertex(FILE *output, const BSP::DrawVertex2 &vertex, const Settings &settings);
+// formats a coordinate: integers without decimals, otherwise up to 4 decimals (no trailing zeros)
+std::string format_number(double value);
+
+// turned: CoD1 terrain vertex flag selecting the diagonal of the quad starting at this vertex
+// offset: added to the position (brush models are stored relative to their origin)
+void write_vertex(FILE *output, const BSP::DrawVertex1 &vertex, const Settings &settings, bool turned = false, const Position &offset = Position(0, 0, 0));
+void write_vertex(FILE *output, const BSP::DrawVertex2 &vertex, const Settings &settings, bool turned = false, const Position &offset = Position(0, 0, 0));
 void write_vertex(FILE *output, double x, double y, double z);
 
-void write_brush(FILE *output, Position position1, Position position2, Position position3, const char *texture, const Settings &settings);
+// returns the texture name as it has to be written in a map of settings.map_version
+std::string map_texture_name(const char *texture, const Settings &settings, bool caulk);
+
+// contents: content flags of the side's material; CONTENTS_DETAIL is written for CoD1 maps
+void write_brush(FILE *output, Position position1, Position position2, Position position3, const char *texture, const Settings &settings, unsigned int contents = 0);
+
+#define CONTENTS_DETAIL 0x8000000
 
 void push_if_unique(std::vector<Position> &positions, const Position &position);
 

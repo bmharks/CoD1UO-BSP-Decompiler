@@ -11,6 +11,12 @@
 #include "lumps.hpp"
 #include "map.hpp"
 
+#ifdef _WIN32
+#define PATH_SEPARATOR "\\"
+#else
+#define PATH_SEPARATOR "/"
+#endif
+
 using namespace BSP;
 
 int main(int argc, char *argv[])
@@ -20,7 +26,7 @@ int main(int argc, char *argv[])
     if (argc < 2)
     {
         fprintf(stderr, "ERROR: Nothing to decompile, drop one or multiple BSP files onto the executable to decompile\n\n");
-        system("pause");
+        pause_console();
         return 1;
     }
 
@@ -32,7 +38,7 @@ int main(int argc, char *argv[])
     std::string root_path(settings.executable);
     root_path = root_path.substr(0, root_path.find_last_of("/\\") + 1);
 
-    std::string data_path = root_path + "data\\";
+    std::string data_path = root_path + "data" PATH_SEPARATOR;
     boost::filesystem::path bfs_data_path(data_path);
     if (!boost::filesystem::exists(bfs_data_path) || !boost::filesystem::is_directory(bfs_data_path))
     {
@@ -48,7 +54,7 @@ int main(int argc, char *argv[])
     if (initialise_settings(settings, (root_path + "settings.lua").c_str()))
     {
         printf("\n");
-        system("pause");
+        pause_console();
         return 1;
     }
 
@@ -129,13 +135,13 @@ int main(int argc, char *argv[])
 
         if (settings.export_raw_lumps)
         {
-            boost::filesystem::path bfs_bsp_path_raw_lumps(bsp_path + "raw_lumps\\");
+            boost::filesystem::path bfs_bsp_path_raw_lumps(bsp_path + "raw_lumps" PATH_SEPARATOR);
             if (!boost::filesystem::exists(bfs_bsp_path_raw_lumps) || !boost::filesystem::is_directory(bfs_bsp_path_raw_lumps))
             {
                 boost::filesystem::create_directory(bfs_bsp_path_raw_lumps);
             }
 
-            write_raw_lumps(bsp, bsp_path + "raw_lumps\\");
+            write_raw_lumps(bsp, bsp_path + "raw_lumps" PATH_SEPARATOR);
         }
 
         if (settings.export_bsp)
@@ -145,13 +151,13 @@ int main(int argc, char *argv[])
 
         if (settings.export_lumps)
         {
-            boost::filesystem::path bfs_bsp_path_lumps(bsp_path + "lumps\\");
+            boost::filesystem::path bfs_bsp_path_lumps(bsp_path + "lumps" PATH_SEPARATOR);
             if (!boost::filesystem::exists(bfs_bsp_path_lumps) || !boost::filesystem::is_directory(bfs_bsp_path_lumps))
             {
                 boost::filesystem::create_directory(bfs_bsp_path_lumps);
             }
 
-            write_lumps(bsp, bsp_path + "lumps\\", settings.export_html);
+            write_lumps(bsp, bsp_path + "lumps" PATH_SEPARATOR, settings.export_html);
         }
 
         if (settings.map)
@@ -167,7 +173,7 @@ int main(int argc, char *argv[])
 
     if (settings.pause)
     {
-        system("pause");
+        pause_console();
     }
     return 0;
 }

@@ -109,7 +109,7 @@ namespace BSP
 
     void DrawVertex1::write(FILE *output) const
     {
-        fprintf(output, "%6g %6g %6g %12g %12g %12g 0x%08x %12g %12g %12g %12g", position[0], position[1], position[2], normal[0], normal[1], normal[2], rgba, unknown[0], unknown[1], unknown[2], unknown[3]);
+        fprintf(output, "%6g %6g %6g %12g %12g %12g 0x%08x %12g %12g %12g %12g", position[0], position[1], position[2], normal[0], normal[1], normal[2], rgba, st[0], st[1], lightmap[0], lightmap[1]);
     }
 
     void DrawVertex2::write(FILE *output) const
