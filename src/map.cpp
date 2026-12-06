@@ -4295,6 +4295,130 @@ namespace
         return inside.size() >= 3 && winding_area(inside, normal) > MIN_AREA;
     }
 
+    // The corners of a fitted portal brush that are outside the walls. Each side is moved into its
+    // wall on its own (portal_edge_overlap), as if the sides next to it stayed where they are;
+    // where two moved sides meet, the corner can end up past the end of both walls, e.g. above
+    // a door frame next to the ceiling. The brush then reaches into the gap behind the walls,
+    // and q3map finds the same cell on both sides of the portal and ignores it.
+    std::vector<Position> portal_corners_outside(const std::vector<SolidBrush> &structural, const std::vector<SolidBrush> &portal_bodies, size_t i, const std::vector<BrushPlane> &planes)
+    {
+        const double NUDGE = 0.25, SAMPLES = 8;
+        const double depths[3] = { 0.05, PORTAL_THICKNESS * 0.5, PORTAL_THICKNESS - 0.25 };
+        const std::vector<BrushPlane> &original = portal_bodies[i].planes; // the sides as the polygon gives them
+        const Normal body = -planes[0].normal;
+        std::vector<Position> outside;
+
+        Winding face = portal_face(planes), polygon = portal_face(original);
+        if (face.size() < 3 || polygon.size() < 3)
+        {
+            return outside;
+        }
+        Position centre(0.0, 0.0, 0.0);
+        for (size_t v = 0; v < face.size(); v++)
+        {
+            centre += face[v];
+        }
+        centre /= (double) face.size();
+
+        for (size_t v = 0; v < face.size(); v++)
+        {
+            const Position &corner = face[v];
+            bool beyond = false;
+            for (size_t p = 2; p < original.size() && !beyond; p++)
+            {
+                beyond = dot(original[p].normal, corner) > original[p].distance + 0.05;
+            }
+            if (!beyond)
+            {
+                continue;
+            }
+
+            // the area between the corner and the nearest corner of the polygon
+            size_t nearest = 0;
+            for (size_t k = 1; k < polygon.size(); k++)
+            {
+                if ((polygon[k] - corner).length() < (polygon[nearest] - corner).length())
+                {
+                    nearest = k;
+                }
+            }
+            bool solid = true;
+            for (int s = 0; s <= SAMPLES && solid; s++)
+            {
+                Position p = polygon[nearest] + (corner - polygon[nearest]) * (s / SAMPLES);
+                Vector in = centre - p;
+                if (in.length() > NUDGE)
+                {
+                    p += in * (NUDGE / in.length());
+                }
+                bool in_polygon = true;
+                for (size_t k = 2; k < original.size() && in_polygon; k++)
+                {
+                    in_polygon = dot(original[k].normal, p) < original[k].distance - 0.01;
+                }
+                for (int d = 0; d < 3 && solid && !in_polygon; d++)
+                {
+                    solid = in_structure(structural, portal_bodies, i, p + body * depths[d]);
+                }
+            }
+            if (!solid)
+            {
+                outside.push_back(corner);
+            }
+        }
+        return outside;
+    }
+
+    // Moves sides of a fitted portal brush back (overlaps: how far each side, planes[2 + k], was
+    // moved) until no corner is outside the walls: one of the sides at the corner if that is
+    // enough, else all of them.
+    void fit_portal_corners(const std::vector<SolidBrush> &structural, const std::vector<SolidBrush> &portal_bodies, size_t i, std::vector<BrushPlane> &planes, std::vector<double> &overlaps)
+    {
+        for (;;)
+        {
+            std::vector<Position> outside = portal_corners_outside(structural, portal_bodies, i, planes);
+            if (outside.empty())
+            {
+                return;
+            }
+            const Position &corner = outside[0];
+            std::vector<size_t> sides; // the moved sides at the corner, the least moved first
+            for (size_t k = 0; k < overlaps.size(); k++)
+            {
+                if (overlaps[k] > 0.0 && fabs(dot(planes[k + 2].normal, corner) - planes[k + 2].distance) < 0.01)
+                {
+                    sides.push_back(k);
+                }
+            }
+            if (sides.empty())
+            {
+                return; // not made by moving the sides
+            }
+            std::sort(sides.begin(), sides.end(), [&overlaps](size_t a, size_t b) { return overlaps[a] < overlaps[b]; });
+
+            bool fixed = false;
+            for (size_t s = 0; s < sides.size() && !fixed && sides.size() > 1; s++)
+            {
+                std::vector<BrushPlane> trial = planes;
+                trial[sides[s] + 2].distance -= overlaps[sides[s]];
+                if (portal_corners_outside(structural, portal_bodies, i, trial).size() < outside.size())
+                {
+                    planes = trial;
+                    overlaps[sides[s]] = 0.0;
+                    fixed = true;
+                }
+            }
+            if (!fixed)
+            {
+                for (size_t s = 0; s < sides.size(); s++)
+                {
+                    planes[sides[s] + 2].distance -= overlaps[sides[s]];
+                    overlaps[sides[s]] = 0.0;
+                }
+            }
+        }
+    }
+
     // The compiler can store portals of the same plane that overlap (between different cells);
     // overlapping portal brushes make q3map abort. The part of a portal that is covered by an
     // earlier one is cut away; the rest is split into convex pieces.
@@ -4458,6 +4582,7 @@ namespace
         }
 
         std::vector<std::vector<BrushPlane> > fitted(polygons.size());
+        std::vector<std::vector<double> > overlaps(polygons.size()); // how far each side was moved
         for (size_t i = 0; i < polygons.size(); i++)
         {
             const PortalPolygon &polygon = polygons[i];
@@ -4535,12 +4660,16 @@ namespace
                 plane.normal = side;
                 plane.distance = dot(side, a);
                 plane.material_id = PORTAL_NODRAW_FACE;
+                double overlap = 0.0;
                 if (!shared && !coplanar_neighbour_edge(polygons, i, a, b, side, plane))
                 {
-                    plane.distance += portal_edge_overlap(structural, portal_bodies, i, polygon.points[(v + polygon.points.size() - 1) % polygon.points.size()], a, b, polygon.points[(v + 2) % polygon.points.size()], side, -polygon.normal);
+                    overlap = portal_edge_overlap(structural, portal_bodies, i, polygon.points[(v + polygon.points.size() - 1) % polygon.points.size()], a, b, polygon.points[(v + 2) % polygon.points.size()], side, -polygon.normal);
+                    plane.distance += overlap;
                 }
                 planes.push_back(plane);
+                overlaps[i].push_back(overlap);
             }
+            fit_portal_corners(structural, portal_bodies, i, planes, overlaps[i]);
         }
 
         // the moved edges must not make portals of the same plane overlap (q3map aborts): such
