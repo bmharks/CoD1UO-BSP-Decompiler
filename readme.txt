@@ -224,12 +224,12 @@ Limitations
 - Brush model faces are fitted in model space, as Quake 3's q3map projects
   them (checked on pavlov's brush models: 87 % within half a texel, 0.3 %
   differ).
-- The map has not been lit. flare (the light compiler) does not start under
-  Wine here: its file system finds no search path ("Filesystem call made
-  without initialization"), even for the original BSP. It reads only
-  flare.cfg and never looks at the game folders, with any of -basedir,
-  -gamedir, -game or working folder tried. It is also an OpenGL viewer. Try
-  it on Windows, or disassemble its FS_Startup.
+- Lighting (flare) works, see "Lighting with flare" below. Not yet done: the
+  cell / portal lumps (the original mp_harbor has 18 cells, the recompile 1)
+  and lump 32 (3 MB in the original, missing in the recompile). Both are
+  probably made from portal brushes, which the BSP does not keep as brushes.
+  flare also reports "Couldn't derive lightmap <-> vertex equations" for
+  about 250 small polygons on mp_harbor.
 - Only CoD1 / UO output (map_version 1) was tested. The CoD2+ output (mesh
   triangles, map_version 2-5) is unchanged in format and untested.
 - Terrain and curves are written as patchTerrainDef3 grids and strips, still
@@ -248,6 +248,25 @@ Limitations
 Other things worth knowing
 --------------------------
 
+- Lighting with flare (uotools/bin/flare.exe), same command as the stock
+  batch file: flare -extra -sundiffusesamples 3 -game uo <map>. Run q3map
+  and q3map -vis first.
+  - The map path must contain a folder named "game" that is the install
+    folder (the one with main/ and uo/), e.g. K:/game/uo/maps/mp/mymap. flare
+    finds its base folder by searching the map path for "game" (q3map's old
+    SetQdirFromPath); without it the search path is empty and it fails with
+    "Filesystem call made without initialization". A link or junction named
+    game works. The option names do not help: -BaseDir sets fs_basegame,
+    -Game and -GameDir set fs_game, nothing sets the base folder.
+  - main/default.cfg must exist and not be empty.
+  - It needs the main and uo .pk3 files (shaders, images).
+  - Compile with -samplesize 16. The original maps were lit at about 16
+    units per lightmap texel; the stock batch file's 32 gives a quarter of the
+    texels (mp_harbor: 2 lightmap pages instead of the original's 7; with 16:
+    5).
+  - Result on mp_harbor (-samplesize 16): lightmap brightness sampled at
+    33074 matching surface points: mean 56.4 vs. 57.0 in the original,
+    median difference 3.3 of 255, 85 % within 16, correlation 0.89.
 - Setting up q3map (uotools/bin/q3map.exe from the mod tools):
   - The tools must be inside a folder named "Call of Duty". The game folder
     (uo) and main/ must be next to them.
