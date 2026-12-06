@@ -12,3 +12,8 @@ bin/bsp_decompiler
 # output of running the decompiler from bin/
 bin/data/
 bin/error.log
+
+# custom map testing (test_custom_map.py): local tools, game links and output
+test_custom_map.py
+custom_test/
+maps/
