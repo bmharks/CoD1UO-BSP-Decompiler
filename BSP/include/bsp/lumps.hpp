@@ -204,9 +204,10 @@ namespace BSP
         void write(FILE *output) const;
     };
 
+    // CoD1 lump 18: one entry per cell side of a portal (each portal is stored for both cells)
     struct Portal
     {
-        unsigned int unknown[4];
+        unsigned int unknown[4]; // CoD1: plane, cell it leads to, first vertex (lump 11), vertex count
 
         void write(FILE *output) const;
     };
@@ -311,6 +312,47 @@ namespace BSP
     struct PatchCollisionIndex
     {
         unsigned short vertex;
+
+        void write(FILE *output) const;
+    };
+
+    // CoD1 lump 9: surfaces of a func_cullgroup entity (not drawn when their bounds are culled);
+    // the compiler puts the triangle soups of the cullgroups first
+    struct Cullgroup
+    {
+        float mins[3];
+        float maxs[3];
+        unsigned int first_soup;
+        unsigned int soup_count;
+
+        void write(FILE *output) const;
+    };
+
+    // CoD1 lump 10: lists of cullgroups (the cells refer to them)
+    struct CullgroupIndex
+    {
+        unsigned int cullgroup;
+
+        void write(FILE *output) const;
+    };
+
+    // CoD1 lump 12: a common/occluder brush; inside of its planes: normal . p <= distance
+    struct Occluder
+    {
+        unsigned int first_plane; // into lump 13
+        unsigned short plane_count;
+        unsigned short edge_count;
+        unsigned int first_edge;  // into lump 14
+        unsigned int first_point;
+        unsigned int point_count;
+
+        void write(FILE *output) const;
+    };
+
+    // CoD1 lump 13: plane (lump 2) of an occluder
+    struct OccluderPlane
+    {
+        unsigned int plane;
 
         void write(FILE *output) const;
     };

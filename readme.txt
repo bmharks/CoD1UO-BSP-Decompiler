@@ -224,12 +224,24 @@ Limitations
 - Brush model faces are fitted in model space, as Quake 3's q3map projects
   them (checked on pavlov's brush models: 87 % within half a texel, 0.3 %
   differ).
-- Lighting (flare) works, see "Lighting with flare" below. Not yet done: the
-  cell / portal lumps (the original mp_harbor has 18 cells, the recompile 1)
-  and lump 32 (3 MB in the original, missing in the recompile). Both are
-  probably made from portal brushes, which the BSP does not keep as brushes.
-  flare also reports "Couldn't derive lightmap <-> vertex equations" for
-  about 250 small polygons on mp_harbor.
+- Lighting (flare) works, see "Lighting with flare" below. Lump 32 (3 MB in
+  every original, missing in the recompile) is still unexplained.
+- Cell portals are off by default (map_portals = 0): the recompiled map then
+  has a single cell, so the engine has no cells to cull with (it compiles and
+  plays, but draws more than the original). With map_portals = 1 the portal
+  brushes are rebuilt (see "How cell portals are rebuilt") and most maps get
+  their cells back, but q3map aborts on mp_bocage, mp_neuville and
+  trainstation ("bad portals" or "triangulation failed"). Try 1 first; if
+  q3map aborts, go back to 0. Occluders and func_cullgroup entities are
+  always written.
+- flare warns "Couldn't derive lightmap <-> vertex equations for poly at
+  (x, y, z)" for 251 polygons on mp_harbor. 217 of them (86 %) are
+  common/blackish, a black filler texture where the lightmap cannot show.
+  The rest are small pieces of sewerpipe_lead3 (14), rock@stonecore (12),
+  brick walls (4) and broken window glass (4). They are not degenerate
+  (median area 30 square units, 4 lightmap texels across); flare leaves
+  their lightmaps unlit or wrong. The light compile still completes. Not
+  checked whether the original compile warned about the same polygons.
 - Only CoD1 / UO output (map_version 1) was tested. The CoD2+ output (mesh
   triangles, map_version 2-5) is unchanged in format and untested.
 - Terrain and curves are written as patchTerrainDef3 grids and strips, still
@@ -244,6 +256,68 @@ Limitations
   includes <lua/lua.h>, or <lua.h> when that is missing; check the Lua include
   path. A Makefile for Linux builds to bin/bsp_decompiler.
 
+
+How cell portals are rebuilt
+----------------------------
+
+CoD1 splits the world into cells with portal brushes: a thin brush with one
+common/portal face on the portal plane and common/portalnodraw on the other
+sides (MP_FOY.MAP has 326). The compiler removes the brushes but keeps the
+portal polygons, clipped by the structural brushes (lump 18 portals: plane,
+cell it leads to, first vertex and vertex count in lump 11; each portal is
+stored once from each side; lump 17 cells point into lump 18). With
+map_portals = 1 in settings.lua (default 0) each polygon becomes an 8 unit
+thick portal brush again (write_portal_brushes in src/map.cpp):
+
+- Portals of the same plane that overlap (the original mp_bocage has some)
+  are cut against each other; q3map aborts on overlapping portal brushes.
+- Where two portals meet at an angle and both bodies lean into each other,
+  the shared side is mitred.
+- A polygon stops exactly at the wall face. Where the wall has a pocket
+  there (mp_harbor: the 4 unit slot between a window pane and the wall,
+  which a structural brush missing from the BSP's brush lump closed), the
+  cell leaks past the portal. So an edge that lies against a wall is moved
+  into it, up to 16 units, until it is inside structural brushes (or another
+  portal's body) along its whole length, corners included. Edges in open
+  space stay where they are.
+- Two pieces of an opening in the same plane can leave a sliver between them
+  (one edge clipped by a sloped brush): the edge is moved onto the
+  neighbour's edge.
+- If any of this makes portals of the same plane overlap, they keep the
+  plain polygon.
+
+Results (q3map -samplesize 16 -blocksize 0, cells matched by bounds):
+mp_harbor all 18 cells and 142/142 portals (plus 2 empty slivers), mp_pavlov
+20/20, mp_ship 40/40, mp_brecourt 10/10, mp_powcamp 6/6, mp_stalingrad,
+mp_rocket, mp_railyard, mp_hurtgen all cells; mp_foy 98 of 99 (100 cells),
+mp_dawnville 27 of 29, mp_tigertown 41 of 46. Where cells are missing, a
+cell leaks into its neighbour ("has the same cell on both sides" warnings).
+Known causes: brushes the compiler did not keep in the brush lump (visual
+only structural pieces come back as patches, which do not seal), and
+portals whose body cuts surfaces q3map then cannot triangulate.
+
+Things that did not work: thinner portal brushes (4 or 2 units: more
+failures); putting the body on the side with less geometry (q3map cares
+which way the portal face points: mp_harbor broke).
+
+Occluders and cullgroups
+------------------------
+
+- common/occluder brushes: lump 12 (20 bytes: first plane, plane count u16,
+  edge count u16, first edge, first point, point count), lump 13 plane
+  indices (into lump 2, inside is normal . p <= distance), 14 edges, 15
+  points. They are written back as brushes, 0.25 units smaller and with the
+  corners on a 0.25 grid: with the exact float planes q3map aborts with
+  "unmatched edge in occluder brush" (mp_dawnville), with 0.5 it crashes
+  (mp_depot).
+- func_cullgroup entities: lump 9 (32 bytes: bounds, first triangle soup,
+  soup count; the compiler puts the cullgroup soups first, the AABB tree in
+  lump 16 starts after them). Lump 10 is a list of cullgroup indices (the
+  cells refer to it). Each cullgroup becomes a func_cullgroup entity with its
+  patches and the non-structural brushes whose drawn faces are in its soups
+  (mp_foy: 75 entities, 586 brushes, 1612 patches). This also fixed mp_depot,
+  where a wire (autosprite2, which cannot be split) crosses a cell boundary:
+  in a cullgroup it is not split.
 
 Other things worth knowing
 --------------------------
@@ -324,6 +398,11 @@ with the real shaders and collmaps loaded. Command: q3map -game uo
 
 - Decompile: 43 of 43.
 - q3map BSP and vis: 37 of 43. All 16 multiplayer maps.
+- With occluders and cullgroups, default settings (map_portals = 0), 43
+  maps plus mp_foy from UO: 38 of 44, all 17 multiplayer maps; the six
+  failures are those below.
+- With map_portals = 1: 35 of 44. mp_bocage, mp_neuville and trainstation
+  fail as well.
 
 Still failing, all with "triangulation failed" (q3map's merged coplanar
 terrain polygons; see "q3map merges coplanar terrain" above):

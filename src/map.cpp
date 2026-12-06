@@ -506,10 +506,16 @@ namespace
         // true if the point lies on a face of a brush with the given orientation and material
         bool point_on_face(const Position &point, const Normal &normal, unsigned int material_id, BSP_Handle *bsp) const
         {
+            return brush_with_face(point, normal, material_id, bsp) >= 0;
+        }
+
+        // the brush (in the order they were added) with a face at the point, -1 for none
+        int brush_with_face(const Position &point, const Normal &normal, unsigned int material_id, BSP_Handle *bsp) const
+        {
             std::unordered_map<long long, std::vector<unsigned int> >::const_iterator it = cells.find(key(cell(point.x), cell(point.y), cell(point.z)));
             if (it == cells.end())
             {
-                return false;
+                return -1;
             }
 
             for (size_t c = 0; c < it->second.size(); c++)
@@ -542,10 +548,10 @@ namespace
 
                 if (inside && on_face)
                 {
-                    return true;
+                    return (int) it->second[c];
                 }
             }
-            return false;
+            return -1;
         }
 
         // True if the triangle lies on brush faces having the same material (material ids are
@@ -2652,7 +2658,7 @@ namespace
     }
 
     template <typename DrawVertex>
-    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const Position &origin, unsigned int &written, unsigned int &skipped)
+    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const Position &origin, const std::vector<int> &soup_groups, int group, unsigned int &written, unsigned int &skipped)
     {
         const DrawVertex *vertices = bsp->array<DrawVertex>(DRAWVERTICES);
         const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
@@ -2665,7 +2671,7 @@ namespace
         for (unsigned int s = model.trianglesoups_offset; s < model.trianglesoups_offset + model.trianglesoups_size && s < bsp->size(TRIANGLESOUPS); s++)
         {
             const TriangleSoup &soup = soups[s];
-            if ((soup.triangle_length % 3) || (soup.triangle_offset % 3))
+            if ((soup.triangle_length % 3) || (soup.triangle_offset % 3) || (s < soup_groups.size() ? soup_groups[s] : -1) != group)
             {
                 continue;
             }
@@ -2856,6 +2862,885 @@ void map_prepare(BSP_Handle *bsp, FILE *output, std::list<Entity> &entities, std
     printf("100.0%%\n");
 }
 
+namespace
+{
+    ////////////////////////////////////////////////////////////////
+    // Occluders and cullgroups (CoD1)
+    ////////////////////////////////////////////////////////////////
+    //
+    // common/occluder brushes hide what is behind them from the renderer; the compiler keeps
+    // their planes (lumps 12 and 13). func_cullgroup entities group detail surfaces that are
+    // culled together; the compiler keeps a range of triangle soups for each (lump 9).
+
+    const double OCCLUDER_INSET = 0.25, OCCLUDER_GRID = 0.25;
+
+    unsigned int write_occluder_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsigned int &brush_i)
+    {
+        if (!bsp->exists(OCCLUDER) || !bsp->exists(OCCLUDERPLANES))
+        {
+            return 0;
+        }
+        const Occluder *occluders = bsp->array<Occluder>(OCCLUDER);
+        const OccluderPlane *occluder_planes = bsp->array<OccluderPlane>(OCCLUDERPLANES);
+        const Plane *bsp_planes = bsp->array<Plane>(PLANES);
+        unsigned int plane_count = bsp->size(PLANES);
+
+        unsigned int written = 0;
+        for (unsigned int o = 0; o < bsp->size(OCCLUDER); o++)
+        {
+            std::vector<BrushPlane> planes;
+            for (unsigned int i = 0; i < occluders[o].plane_count; i++)
+            {
+                unsigned int k = occluders[o].first_plane + i;
+                if (k >= bsp->size(OCCLUDERPLANES) || occluder_planes[k].plane >= plane_count)
+                {
+                    break;
+                }
+                const Plane &p = bsp_planes[occluder_planes[k].plane];
+                BrushPlane plane;
+                plane.normal = Normal(p.normal[0], p.normal[1], p.normal[2]);
+                // a bit smaller: q3map also aborts when vertices of the surfaces around end up on
+                // the occluder's edges; the occlusion hardly changes
+                plane.distance = p.distance - OCCLUDER_INSET;
+                plane.material_id = 0;
+                planes.push_back(plane);
+            }
+
+            std::vector<Position> points;
+            std::vector<unsigned int> materials;
+            std::vector<Winding> windings;
+            brush_faces(planes, points, materials, &windings);
+            if (planes.size() != occluders[o].plane_count || materials.size() < 4)
+            {
+                fprintf(stderr, "WARNING: occluder %u has no volume, skipped\n", o);
+                continue;
+            }
+
+            // each face through three of its corners, rounded to the grid: q3map aborts
+            // ("unmatched edge") when the faces of an occluder do not meet in exactly the same
+            // edges, which the float planes of slanted occluders do not quite do
+            fprintf(output, "// brush %u\n{\n", brush_i);
+            brush_i++;
+            for (size_t f = 0; f < materials.size(); f++)
+            {
+                Normal normal = map_plane_normal(points[f * 3], points[f * 3 + 1], points[f * 3 + 2]);
+                Winding corners;
+                for (size_t v = 0; v < windings[f].size(); v++)
+                {
+                    const Position &w = windings[f][v];
+                    Position c(floor(w.x / OCCLUDER_GRID + 0.5) * OCCLUDER_GRID, floor(w.y / OCCLUDER_GRID + 0.5) * OCCLUDER_GRID, floor(w.z / OCCLUDER_GRID + 0.5) * OCCLUDER_GRID);
+                    if (corners.empty() || (c - corners.back()).length() > OCCLUDER_GRID * 0.5)
+                    {
+                        corners.push_back(c);
+                    }
+                }
+                double best = 0.0;
+                size_t a = 0, b = 1, c = 2;
+                for (size_t i = 0; i < corners.size(); i++)
+                    for (size_t j = i + 1; j < corners.size(); j++)
+                        for (size_t k = j + 1; k < corners.size(); k++)
+                        {
+                            double area = cross(corners[j] - corners[i], corners[k] - corners[i]).length();
+                            if (area > best)
+                            {
+                                best = area;
+                                a = i;
+                                b = j;
+                                c = k;
+                            }
+                        }
+                if (best < OCCLUDER_GRID)
+                {
+                    write_brush(output, points[f * 3], points[f * 3 + 1], points[f * 3 + 2], "textures/common/occluder", settings);
+                    continue;
+                }
+                if (dot(map_plane_normal(corners[a], corners[b], corners[c]), normal) < 0.0)
+                {
+                    std::swap(a, c);
+                }
+                write_brush(output, corners[a], corners[b], corners[c], "textures/common/occluder", settings);
+            }
+            fprintf(output, "}\n");
+            written++;
+        }
+        return written;
+    }
+
+    // the cullgroup of each triangle soup, -1 for none
+    std::vector<int> soup_cullgroups(BSP_Handle *bsp)
+    {
+        std::vector<int> groups(bsp->size(TRIANGLESOUPS), -1);
+        if (!bsp->exists(CULLGROUPS))
+        {
+            return groups;
+        }
+        const Cullgroup *cullgroups = bsp->array<Cullgroup>(CULLGROUPS);
+        for (unsigned int g = 0; g < bsp->size(CULLGROUPS); g++)
+        {
+            for (unsigned int s = cullgroups[g].first_soup; s < cullgroups[g].first_soup + cullgroups[g].soup_count && s < groups.size(); s++)
+            {
+                if (groups[s] < 0)
+                {
+                    groups[s] = (int) g;
+                }
+            }
+        }
+        return groups;
+    }
+
+    template <typename DrawVertex>
+    void vote_cullgroup_brushes(BSP_Handle *bsp, const BrushLookup &lookup, const std::vector<unsigned int> &brush_ids, const std::vector<int> &soup_groups, std::vector<std::map<int, unsigned int> > &votes)
+    {
+        const DrawVertex *vertices = bsp->array<DrawVertex>(DRAWVERTICES);
+        const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
+        const TriangleSoup *soups = bsp->array<TriangleSoup>(TRIANGLESOUPS);
+        for (unsigned int s = 0; s < soup_groups.size(); s++)
+        {
+            if (soup_groups[s] < 0)
+            {
+                continue;
+            }
+            const TriangleSoup &soup = soups[s];
+            for (unsigned int i = 0; i < soup.triangle_length / 3; i++)
+            {
+                unsigned int t = soup.triangle_offset / 3 + i;
+                if (t >= bsp->size(DRAWINDICES))
+                {
+                    break;
+                }
+                Position p[3];
+                bool valid = true;
+                for (int v = 0; v < 3 && valid; v++)
+                {
+                    unsigned int k = soup.vertex_offset + indices[t].vertex[v];
+                    valid = k < bsp->size(DRAWVERTICES);
+                    if (valid)
+                    {
+                        p[v] = vertex_position(vertices[k]);
+                    }
+                }
+                Normal normal = valid ? cross(p[1] - p[0], p[2] - p[0]) : Normal(0, 0, 0);
+                if (normal.length() < 1e-6)
+                {
+                    continue;
+                }
+                int id = lookup.brush_with_face((p[0] + p[1] + p[2]) / 3.0, normal / normal.length(), soup.material_id, bsp);
+                if (id >= 0)
+                {
+                    votes[brush_ids[id]][soup_groups[s]]++;
+                }
+            }
+        }
+    }
+
+    // the cullgroup of each brush of the world, -1 for none: the cullgroup whose triangles lie on
+    // most of the brush's faces
+    std::vector<int> cullgroup_brushes(BSP_Handle *bsp, const Model &model, const std::vector<unsigned int> &offsets, const std::vector<int> &soup_groups, unsigned int cullgroup_count)
+    {
+        std::vector<int> groups(bsp->size(BRUSHES), -1);
+        BrushLookup lookup;
+        std::vector<unsigned int> brush_ids; // lookup id -> brush
+        std::vector<BrushPlane> planes;
+        for (unsigned int b = model.brushes_offset; b < model.brushes_offset + model.brushes_size && b < bsp->size(BRUSHES); b++)
+        {
+            brush_planes(bsp, b, offsets, planes);
+            if (planes.size() >= 6)
+            {
+                lookup.add(planes);
+                brush_ids.push_back(b);
+            }
+        }
+
+        std::vector<std::map<int, unsigned int> > votes(bsp->size(BRUSHES));
+        vote_cullgroup_brushes<DrawVertex1>(bsp, lookup, brush_ids, soup_groups, votes);
+        const Brush *brushes = bsp->array<Brush>(BRUSHES);
+        for (size_t b = 0; b < votes.size(); b++)
+        {
+            // structural brushes stay in the world, where they seal the cells
+            unsigned int contents = material_contents(bsp, brushes[b].material_id);
+            if ((contents & 1) && !(contents & 0x8000000))
+            {
+                continue;
+            }
+            unsigned int best = 0;
+            for (std::map<int, unsigned int>::const_iterator it = votes[b].begin(); it != votes[b].end(); it++)
+            {
+                if (it->second > best && it->first < (int) cullgroup_count)
+                {
+                    best = it->second;
+                    groups[b] = it->first;
+                }
+            }
+        }
+        return groups;
+    }
+
+    ////////////////////////////////////////////////////////////////
+    // Portal brushes (CoD1)
+    ////////////////////////////////////////////////////////////////
+    //
+    // The mapper splits the world into cells with thin portal brushes: one face common/portal on
+    // the portal plane, the others common/portalnodraw. The compiler removes them, but keeps the
+    // portal polygons it made (lump 18, vertices in lump 11), clipped by the structural brushes,
+    // once for each of the two cells. Each polygon becomes a portal brush again, enlarged a bit so
+    // that it reaches into the walls around the opening.
+
+    const double PORTAL_THICKNESS = 8.0; // the original maps use 8 - 16 units
+    const double PORTAL_MAX_OVERLAP = 16.0; // how far an edge may be moved into the walls
+    const double PORTAL_STEP = 0.5;
+    const unsigned int PORTAL_FACE = 0xfffffff0, PORTAL_NODRAW_FACE = 0xfffffff1; // pseudo material ids
+
+    struct PortalPolygon
+    {
+        Winding points;
+        Normal normal;
+        double distance;
+        Position center;
+    };
+
+    const unsigned int CONTENTS_SOLID = 1, CONTENTS_DETAIL = 0x8000000;
+
+    // structural brushes seal the cells; detail brushes do not
+    bool is_structural(unsigned int contents)
+    {
+        return (contents & CONTENTS_SOLID) && !(contents & CONTENTS_DETAIL);
+    }
+
+    struct SolidBrush
+    {
+        std::vector<BrushPlane> planes;
+        Position mins, maxs;
+        size_t first_plane; // the planes before it are the bounds
+
+        explicit SolidBrush(const std::vector<BrushPlane> &brush_planes) : planes(brush_planes), first_plane(6)
+        {
+            // the first 6 sides of a CoD1 brush are its bounds: -x +x -y +y -z +z
+            mins = Position(-planes[0].distance, -planes[2].distance, -planes[4].distance);
+            maxs = Position(planes[1].distance, planes[3].distance, planes[5].distance);
+        }
+
+        SolidBrush(const std::vector<BrushPlane> &brush_planes, const Position &brush_mins, const Position &brush_maxs) :
+            planes(brush_planes), mins(brush_mins), maxs(brush_maxs), first_plane(0)
+        {
+        }
+
+        bool contains(const Position &p) const
+        {
+            const double INSIDE = 0.01;
+            if (p.x <= mins.x || p.y <= mins.y || p.z <= mins.z || p.x >= maxs.x || p.y >= maxs.y || p.z >= maxs.z)
+            {
+                return false;
+            }
+            for (size_t i = first_plane; i < planes.size(); i++)
+            {
+                if (dot(planes[i].normal, p) > planes[i].distance - INSIDE)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
+    bool coplanar(const BrushPlane &a, const BrushPlane &b)
+    {
+        double d = dot(a.normal, b.normal);
+        return fabs(fabs(d) - 1.0) < 1e-4 && fabs(a.distance - (d > 0.0 ? b.distance : -b.distance)) < 0.1;
+    }
+
+    // inside a structural brush, or inside the body of another portal brush (skip: the portal
+    // itself); the bodies of portals in the same plane do not count, they must not overlap
+    bool in_structure(const std::vector<SolidBrush> &structural, const std::vector<SolidBrush> &portal_bodies, size_t skip, const Position &p)
+    {
+        for (size_t i = 0; i < structural.size(); i++)
+        {
+            if (structural[i].contains(p))
+            {
+                return true;
+            }
+        }
+        for (size_t i = 0; i < portal_bodies.size(); i++)
+        {
+            if (i != skip && portal_bodies[i].contains(p) && !coplanar(portal_bodies[i].planes[0], portal_bodies[skip].planes[0]))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // How far the edge a-b of a portal can be moved outward (along side, in the portal plane)
+    // into the wall it lies against. The stored polygon stops at the wall face, also where the
+    // wall has a pocket (e.g. the slot between a window pane and the wall around it) that a
+    // brush lost by the compiler closed; without the brush the pocket leaks past the portal.
+    // The edge moves to where it is inside structural brushes along its whole length and
+    // through the portal thickness. It stays where it is if no part of it lies against a wall
+    // (it would cross an opening into another cell) or if no such position exists.
+    double portal_edge_overlap(const std::vector<SolidBrush> &structural, const std::vector<SolidBrush> &portal_bodies, size_t skip, const Position &previous, const Position &a, const Position &b, const Position &next, const Normal &side, const Normal &body)
+    {
+        Vector edge = b - a;
+        double length = edge.length();
+        if (length < 2.0)
+        {
+            return 0.0;
+        }
+        int samples = std::max(2, (int) ceil(length / 4.0));
+        const double depths[3] = { 0.05, PORTAL_THICKNESS * 0.5, PORTAL_THICKNESS - 0.25 }; // the portal face and the body
+        int steps = (int) (PORTAL_MAX_OVERLAP / PORTAL_STEP);
+
+        double enter = 0.0, leave = PORTAL_MAX_OVERLAP; // all samples are solid between these
+        bool against_wall = false;
+        for (int i = 0; i <= samples; i++)
+        {
+            double t = 1.0 + (length - 2.0) * i / samples;
+            for (int d = 0; d < 3; d++)
+            {
+                Position base = a + edge * (t / length) + body * depths[d];
+                int first = -1, last = -1;
+                for (int k = 1; k <= steps; k++)
+                {
+                    bool solid = in_structure(structural, portal_bodies, skip, base + side * (k * PORTAL_STEP));
+                    if (solid && first < 0)
+                    {
+                        first = k;
+                    }
+                    if (first >= 0)
+                    {
+                        if (!solid)
+                        {
+                            break;
+                        }
+                        last = k;
+                    }
+                }
+                if (first < 0)
+                {
+                    return 0.0;
+                }
+                against_wall = against_wall || first == 1;
+                enter = std::max(enter, first * PORTAL_STEP);
+                leave = std::min(leave, last * PORTAL_STEP);
+            }
+        }
+        if (!against_wall || enter > leave)
+        {
+            return 0.0;
+        }
+
+        // moving the edge also moves its ends along the neighbouring edges: the whole moved edge,
+        // corners included, has to be inside the walls (a corner can be past the end of a wall)
+        Vector to_a = a - previous, to_b = b - next;
+        if (to_a.length() < 1e-6 || to_b.length() < 1e-6)
+        {
+            return 0.0;
+        }
+        to_a /= to_a.length();
+        to_b /= to_b.length();
+        if (fabs(dot(to_a, side)) < 0.05 || fabs(dot(to_b, side)) < 0.05)
+        {
+            return 0.0;
+        }
+        for (double overlap = std::min(enter + 1.0, (enter + leave) * 0.5); overlap >= enter - 1e-6; overlap -= PORTAL_STEP)
+        {
+            Position moved_a = a + to_a * (overlap / dot(to_a, side));
+            Position moved_b = b + to_b * (overlap / dot(to_b, side));
+            Vector moved = moved_b - moved_a;
+            double moved_length = moved.length();
+            if (moved_length < 1.0 || dot(moved, edge) <= 0.0)
+            {
+                continue;
+            }
+            int count = std::max(2, (int) ceil(moved_length / 2.0));
+            bool solid = true;
+            for (int i = 0; i <= count && solid; i++)
+            {
+                double t = 0.25 + (moved_length - 0.5) * i / count;
+                for (int d = 0; d < 3 && solid; d++)
+                {
+                    solid = in_structure(structural, portal_bodies, skip, moved_a + moved * (t / moved_length) + body * depths[d]);
+                }
+            }
+            if (solid)
+            {
+                return overlap;
+            }
+        }
+        return 0.0;
+    }
+
+    // true if the edge a-b of one polygon lies on an edge of the other (coplanar) polygon
+    bool shared_portal_edge(const Position &a, const Position &b, const PortalPolygon &other)
+    {
+        const double TOLERANCE = 0.1;
+        Vector direction = b - a;
+        double length = direction.length();
+        if (length < TOLERANCE)
+        {
+            return false;
+        }
+        direction /= length;
+        for (size_t v = 0; v < other.points.size(); v++)
+        {
+            const Position &c = other.points[v], &d = other.points[(v + 1) % other.points.size()];
+            // both ends of the other edge on the line a-b, and the edges overlap
+            Vector ca = c - a, da = d - a;
+            if ((ca - direction * dot(ca, direction)).length() > TOLERANCE || (da - direction * dot(da, direction)).length() > TOLERANCE)
+            {
+                continue;
+            }
+            double t0 = dot(ca, direction), t1 = dot(da, direction);
+            if (std::max(t0, t1) > TOLERANCE && std::min(t0, t1) < length - TOLERANCE)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Two pieces of an opening in the same plane can leave a sliver between them where their
+    // edges are not quite parallel (one was clipped by a sloped brush). If the edge a-b has such
+    // a neighbour edge a few units outward, the side plane becomes that edge's line: the
+    // sliver is covered, and the pieces still do not overlap.
+    bool coplanar_neighbour_edge(const std::vector<PortalPolygon> &polygons, size_t i, const Position &a, const Position &b, const Normal &side, BrushPlane &plane)
+    {
+        const double MAX_GAP = 4.0, MIN_PARALLEL = 0.995;
+        const PortalPolygon &polygon = polygons[i];
+        Vector edge = b - a;
+        double length = edge.length();
+        if (length < 1.0)
+        {
+            return false;
+        }
+        Vector direction = edge / length;
+        for (size_t j = 0; j < polygons.size(); j++)
+        {
+            const PortalPolygon &other = polygons[j];
+            if (j == i || fabs(fabs(dot(other.normal, polygon.normal)) - 1.0) > 1e-4 || fabs(dot(polygon.normal, other.center) - polygon.distance) > 0.1)
+            {
+                continue;
+            }
+            for (size_t v = 0; v < other.points.size(); v++)
+            {
+                const Position &c = other.points[v], &d = other.points[(v + 1) % other.points.size()];
+                Vector other_edge = d - c;
+                double other_length = other_edge.length();
+                if (other_length < 1.0 || fabs(dot(other_edge / other_length, direction)) < MIN_PARALLEL)
+                {
+                    continue;
+                }
+                // the other edge, as a side plane of this polygon (facing away from it)
+                Normal normal = cross(other_edge, polygon.normal);
+                normal /= normal.length();
+                if (dot(normal, side) < 0.0)
+                {
+                    normal = -normal;
+                }
+                double distance = dot(normal, c);
+                double gap_a = distance - dot(normal, a), gap_b = distance - dot(normal, b);
+                if (gap_a < -0.1 || gap_b < -0.1 || std::max(gap_a, gap_b) > MAX_GAP || std::max(gap_a, gap_b) < 0.1)
+                {
+                    continue;
+                }
+                // the edges must lie side by side
+                double t0 = dot(c - a, direction), t1 = dot(d - a, direction);
+                if (std::max(t0, t1) < 1.0 || std::min(t0, t1) > length - 1.0)
+                {
+                    continue;
+                }
+                plane.normal = normal;
+                plane.distance = distance;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // the part of a convex polygon on the front (keep_front) or back side of a plane
+    Winding clip_winding(const Winding &points, const Normal &normal, double distance, bool keep_front)
+    {
+        const double ON = 0.01;
+        Winding result;
+        for (size_t i = 0; i < points.size(); i++)
+        {
+            const Position &a = points[i], &b = points[(i + 1) % points.size()];
+            double da = dot(normal, a) - distance, db = dot(normal, b) - distance;
+            if (!keep_front)
+            {
+                da = -da;
+                db = -db;
+            }
+            if (da >= -ON)
+            {
+                result.push_back(a);
+            }
+            if ((da > ON && db < -ON) || (da < -ON && db > ON))
+            {
+                result.push_back(a + (b - a) * (da / (da - db)));
+            }
+        }
+        return result;
+    }
+
+    double winding_area(const Winding &points, const Normal &normal)
+    {
+        Vector sum(0.0, 0.0, 0.0);
+        for (size_t i = 0; i < points.size(); i++)
+        {
+            sum += cross(points[i], points[(i + 1) % points.size()]);
+        }
+        return fabs(dot(sum, normal)) * 0.5;
+    }
+
+    PortalPolygon portal_piece(const PortalPolygon &polygon, const Winding &points)
+    {
+        PortalPolygon piece = polygon;
+        piece.points = points;
+        piece.center = Position(0.0, 0.0, 0.0);
+        for (size_t i = 0; i < points.size(); i++)
+        {
+            piece.center += points[i];
+        }
+        piece.center /= (double) points.size();
+        return piece;
+    }
+
+    // the portal face of a portal brush (its first plane), clipped by the other planes
+    Winding portal_face(const std::vector<BrushPlane> &planes)
+    {
+        const double SIZE = 262144.0;
+        const Normal &normal = planes[0].normal;
+        Vector u = fabs(normal.z) < 0.9 ? cross(normal, Normal(0, 0, 1)) : cross(normal, Normal(1, 0, 0));
+        u /= u.length();
+        Vector v = cross(normal, u);
+        Position center = normal * planes[0].distance;
+        Winding face;
+        face.push_back(center + (-u - v) * SIZE);
+        face.push_back(center + (u - v) * SIZE);
+        face.push_back(center + (u + v) * SIZE);
+        face.push_back(center + (-u + v) * SIZE);
+        for (size_t p = 1; p < planes.size() && face.size() >= 3; p++)
+        {
+            face = clip_winding(face, planes[p].normal, planes[p].distance, false);
+        }
+        return face;
+    }
+
+    // true if the face (in the same plane) reaches into the portal brush given by its planes
+    bool portal_faces_overlap(const Winding &face, const std::vector<BrushPlane> &other, const Normal &normal)
+    {
+        const double MIN_AREA = 0.01;
+        Winding inside = face;
+        for (size_t p = 2; p < other.size() && inside.size() >= 3; p++)
+        {
+            inside = clip_winding(inside, other[p].normal, other[p].distance - 0.01, false);
+        }
+        return inside.size() >= 3 && winding_area(inside, normal) > MIN_AREA;
+    }
+
+    // The compiler can store portals of the same plane that overlap (between different cells);
+    // overlapping portal brushes make q3map abort. The part of a portal that is covered by an
+    // earlier one is cut away; the rest is split into convex pieces.
+    std::vector<PortalPolygon> remove_portal_overlaps(const std::vector<PortalPolygon> &polygons)
+    {
+        const double MIN_AREA = 0.5;
+        std::vector<PortalPolygon> result;
+        for (size_t i = 0; i < polygons.size(); i++)
+        {
+            std::vector<PortalPolygon> pieces(1, polygons[i]);
+            for (size_t j = 0; j < result.size() && !pieces.empty(); j++)
+            {
+                const PortalPolygon &other = result[j];
+                double d = dot(other.normal, polygons[i].normal);
+                if (fabs(fabs(d) - 1.0) > 1e-4 || fabs(dot(polygons[i].normal, other.center) - polygons[i].distance) > 0.1)
+                {
+                    continue;
+                }
+
+                std::vector<PortalPolygon> next;
+                for (size_t k = 0; k < pieces.size(); k++)
+                {
+                    // the part inside the other polygon (clipped by all its sides)
+                    Winding inside = pieces[k].points;
+                    std::vector<std::pair<Normal, double> > sides;
+                    for (size_t v = 0; v < other.points.size() && inside.size() >= 3; v++)
+                    {
+                        const Position &a = other.points[v], &b = other.points[(v + 1) % other.points.size()];
+                        Normal side = cross(b - a, other.normal);
+                        if (side.length() < 1e-6)
+                        {
+                            continue;
+                        }
+                        side /= side.length();
+                        if (dot(side, other.center - a) > 0.0)
+                        {
+                            side = -side;
+                        }
+                        sides.push_back(std::make_pair(side, dot(side, a)));
+                        inside = clip_winding(inside, side, dot(side, a), false);
+                    }
+                    if (inside.size() < 3 || winding_area(inside, other.normal) < MIN_AREA)
+                    {
+                        next.push_back(pieces[k]);
+                        continue;
+                    }
+
+                    // the rest: outside the first side, else outside the second side, ...
+                    Winding rest = pieces[k].points;
+                    for (size_t e = 0; e < sides.size() && rest.size() >= 3; e++)
+                    {
+                        Winding outside = clip_winding(rest, sides[e].first, sides[e].second, true);
+                        if (outside.size() >= 3 && winding_area(outside, other.normal) >= MIN_AREA)
+                        {
+                            next.push_back(portal_piece(pieces[k], outside));
+                        }
+                        rest = clip_winding(rest, sides[e].first, sides[e].second, false);
+                    }
+                }
+                pieces.swap(next);
+            }
+            result.insert(result.end(), pieces.begin(), pieces.end());
+        }
+        return result;
+    }
+
+    unsigned int write_portal_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, const std::vector<SolidBrush> &structural, unsigned int &brush_i)
+    {
+        if (!bsp->exists(PORTALS) || !bsp->exists(PORTALVERTICES) || !bsp->size(PORTALS))
+        {
+            return 0;
+        }
+        const Portal *portals = bsp->array<Portal>(PORTALS);
+        const PortalVertex *vertices = bsp->array<PortalVertex>(PORTALVERTICES);
+        unsigned int vertex_count = bsp->size(PORTALVERTICES);
+
+        // the polygons, each once (they are stored for both cells, in reverse order)
+        std::set<std::vector<long long> > seen;
+        std::vector<PortalPolygon> polygons;
+        for (unsigned int p = 0; p < bsp->size(PORTALS); p++)
+        {
+            unsigned int first = portals[p].unknown[2], count = portals[p].unknown[3];
+            if (count < 3 || first + count > vertex_count)
+            {
+                continue;
+            }
+
+            PortalPolygon polygon;
+            std::vector<long long> key;
+            for (unsigned int v = 0; v < count; v++)
+            {
+                const float *position = vertices[first + v].unknown;
+                polygon.points.push_back(Position(position[0], position[1], position[2]));
+                key.push_back(((long long) floor(position[0] * 8.0 + 0.5) * 4000003LL + (long long) floor(position[1] * 8.0 + 0.5)) * 4000003LL + (long long) floor(position[2] * 8.0 + 0.5));
+            }
+            std::sort(key.begin(), key.end());
+            if (!seen.insert(key).second)
+            {
+                continue;
+            }
+
+            // plane (Newell's method)
+            Normal normal(0, 0, 0);
+            Position center(0, 0, 0);
+            for (size_t v = 0; v < polygon.points.size(); v++)
+            {
+                const Position &a = polygon.points[v], &b = polygon.points[(v + 1) % polygon.points.size()];
+                normal += Normal((a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y));
+                center += a;
+            }
+            center /= (double) polygon.points.size();
+            double length = normal.length();
+            if (length < 1e-6)
+            {
+                continue;
+            }
+            polygon.normal = normal / length;
+            polygon.distance = dot(polygon.normal, center);
+            polygon.center = center;
+            polygons.push_back(polygon);
+        }
+        polygons = remove_portal_overlaps(polygons);
+
+        // the portal brushes as the polygons give them; where two portals meet at an angle, one
+        // can end a bit short of the other (the polygons are clipped by different brushes)
+        std::vector<SolidBrush> portal_bodies;
+        for (size_t i = 0; i < polygons.size(); i++)
+        {
+            const PortalPolygon &polygon = polygons[i];
+            std::vector<BrushPlane> planes(2);
+            planes[0].normal = polygon.normal;
+            planes[0].distance = polygon.distance;
+            planes[1].normal = -polygon.normal;
+            planes[1].distance = -(polygon.distance - PORTAL_THICKNESS);
+            Position mins = polygon.points[0], maxs = polygon.points[0];
+            for (size_t v = 0; v < polygon.points.size(); v++)
+            {
+                const Position &a = polygon.points[v], &b = polygon.points[(v + 1) % polygon.points.size()];
+                Normal side = cross(b - a, polygon.normal);
+                if (side.length() < 1e-6)
+                {
+                    continue;
+                }
+                side /= side.length();
+                if (dot(side, polygon.center - a) > 0.0)
+                {
+                    side = -side;
+                }
+                BrushPlane plane;
+                plane.normal = side;
+                plane.distance = dot(side, a);
+                planes.push_back(plane);
+                for (int k = 0; k < 2; k++)
+                {
+                    Position p = a - polygon.normal * (k * PORTAL_THICKNESS);
+                    mins = Position(std::min(mins.x, p.x), std::min(mins.y, p.y), std::min(mins.z, p.z));
+                    maxs = Position(std::max(maxs.x, p.x), std::max(maxs.y, p.y), std::max(maxs.z, p.z));
+                }
+            }
+            portal_bodies.push_back(SolidBrush(planes, mins, maxs));
+        }
+
+        std::vector<std::vector<BrushPlane> > fitted(polygons.size());
+        for (size_t i = 0; i < polygons.size(); i++)
+        {
+            const PortalPolygon &polygon = polygons[i];
+
+            std::vector<BrushPlane> &planes = fitted[i];
+            BrushPlane front;
+            front.normal = polygon.normal;
+            front.distance = polygon.distance;
+            front.material_id = PORTAL_FACE;
+            planes.push_back(front);
+
+            BrushPlane back;
+            back.normal = -front.normal;
+            back.distance = -(front.distance - PORTAL_THICKNESS);
+            back.material_id = PORTAL_NODRAW_FACE;
+            planes.push_back(back);
+
+            for (size_t v = 0; v < polygon.points.size(); v++)
+            {
+                const Position &a = polygon.points[v], &b = polygon.points[(v + 1) % polygon.points.size()];
+                Normal side = cross(b - a, polygon.normal);
+                double side_length = side.length();
+                if (side_length < 1e-6)
+                {
+                    continue;
+                }
+                side /= side_length;
+                if (dot(side, polygon.center - a) > 0.0)
+                {
+                    side = -side;
+                }
+
+                // edges against walls are moved into them; edges shared with another piece of the
+                // same opening stay, or the pieces would overlap. Where two portals meet at an
+                // angle (e.g. the wall and the ceiling of an open box) and both bodies lean into
+                // the other, the side is mitred: overlapping portal brushes break the cell.
+                bool shared = false;
+                for (size_t j = 0; j < polygons.size() && !shared; j++)
+                {
+                    if (j == i || !shared_portal_edge(a, b, polygons[j]))
+                    {
+                        continue;
+                    }
+                    if (fabs(fabs(dot(polygons[j].normal, polygon.normal)) - 1.0) < 1e-4)
+                    {
+                        shared = fabs(dot(polygon.normal, polygons[j].center) - polygon.distance) < 0.1;
+                        continue;
+                    }
+                    const PortalPolygon &other = polygons[j];
+                    Normal other_side = cross(b - a, other.normal);
+                    other_side /= other_side.length();
+                    if (dot(other_side, other.center - a) > 0.0)
+                    {
+                        other_side = -other_side;
+                    }
+                    Normal body = -polygon.normal, other_body = -other.normal;
+                    if (dot(body, -other_side) > 1e-4 && dot(other_body, -side) > 1e-4)
+                    {
+                        Normal miter = cross(b - a, body + other_body);
+                        double miter_length = miter.length();
+                        if (miter_length > 1e-6)
+                        {
+                            miter /= miter_length;
+                            if (dot(miter, polygon.center - a) > 0.0)
+                            {
+                                miter = -miter;
+                            }
+                            side = miter;
+                            shared = true;
+                        }
+                    }
+                }
+
+                BrushPlane plane;
+                plane.normal = side;
+                plane.distance = dot(side, a);
+                plane.material_id = PORTAL_NODRAW_FACE;
+                if (!shared && !coplanar_neighbour_edge(polygons, i, a, b, side, plane))
+                {
+                    plane.distance += portal_edge_overlap(structural, portal_bodies, i, polygon.points[(v + polygon.points.size() - 1) % polygon.points.size()], a, b, polygon.points[(v + 2) % polygon.points.size()], side, -polygon.normal);
+                }
+                planes.push_back(plane);
+            }
+        }
+
+        // the moved edges must not make portals of the same plane overlap (q3map aborts): such
+        // portals keep the polygon as it is
+        std::vector<bool> plain(polygons.size(), false);
+        for (bool changed = true; changed; )
+        {
+            changed = false;
+            std::vector<Winding> faces(polygons.size());
+            for (size_t i = 0; i < polygons.size(); i++)
+            {
+                faces[i] = portal_face(plain[i] ? portal_bodies[i].planes : fitted[i]);
+            }
+            for (size_t i = 0; i < polygons.size(); i++)
+            {
+                for (size_t j = i + 1; j < polygons.size(); j++)
+                {
+                    if ((plain[i] && plain[j]) || !coplanar(portal_bodies[i].planes[0], portal_bodies[j].planes[0]) ||
+                        !portal_faces_overlap(faces[i], plain[j] ? portal_bodies[j].planes : fitted[j], polygons[i].normal))
+                    {
+                        continue;
+                    }
+                    plain[i] = plain[j] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        unsigned int written = 0;
+        for (size_t i = 0; i < polygons.size(); i++)
+        {
+            std::vector<BrushPlane> planes = plain[i] ? portal_bodies[i].planes : fitted[i];
+            for (size_t p = 0; p < planes.size(); p++)
+            {
+                planes[p].material_id = p ? PORTAL_NODRAW_FACE : PORTAL_FACE;
+            }
+
+            std::vector<Position> points;
+            std::vector<unsigned int> materials;
+            brush_faces(planes, points, materials);
+            if (materials.size() < 4)
+            {
+                continue;
+            }
+
+            fprintf(output, "// brush %u\n{\n", brush_i);
+            brush_i++;
+            for (size_t f = 0; f < materials.size(); f++)
+            {
+                write_brush(output, points[f * 3], points[f * 3 + 1], points[f * 3 + 2], materials[f] == PORTAL_FACE ? "textures/common/portal" : "textures/common/portalnodraw", settings);
+            }
+            fprintf(output, "}\n");
+            written++;
+        }
+        return written;
+    }
+}
+
 void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsigned int &entity_i, std::map<int, Entity> &brushmodels)
 {
     printf("  Brushes and triangles...");
@@ -2897,6 +3782,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         }
     }
     unsigned int faces_aligned = 0, faces_unaligned = 0;
+    unsigned int portals_written = 0;
 
     // collision surfaces of the solid patches (CoD1), shared by all models
     CollisionLookup collision;
@@ -2904,6 +3790,16 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     {
         collision.build(bsp);
     }
+
+    // cullgroups (CoD1): their soups are written in func_cullgroup entities, not in the world
+    std::vector<int> soup_groups;
+    unsigned int cullgroup_count = 0;
+    if (settings.map_version == 1)
+    {
+        soup_groups = soup_cullgroups(bsp);
+        cullgroup_count = bsp->exists(CULLGROUPS) ? bsp->size(CULLGROUPS) : 0;
+    }
+    unsigned int occluders_written = 0;
 
     for (unsigned int m = 0; m < model_count; m++)
     {
@@ -2938,10 +3834,29 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
 
         unsigned int brush_i = 0;
         BrushLookup lookup;
+        std::vector<SolidBrush> structural; // for fitting the portal brushes into the walls
         FaceTextureLookup face_textures;
         if (!texture_sizes.empty())
         {
             face_textures.build(bsp, model, texture_sizes);
+        }
+
+        // the brushes of the cullgroups (world only), collected per entity in temporary files
+        std::vector<int> brush_groups;
+        std::vector<FILE *> group_files;
+        std::vector<unsigned int> group_brush_counts;
+        if (m == 0 && cullgroup_count && have_brushes && have_triangles && settings.map_brushes && settings.map_triangles)
+        {
+            brush_groups = cullgroup_brushes(bsp, model, offsets, soup_groups, cullgroup_count);
+            group_files.assign(cullgroup_count, NULL);
+            group_brush_counts.assign(cullgroup_count, 0);
+            for (size_t b = 0; b < brush_groups.size(); b++)
+            {
+                if (brush_groups[b] >= 0 && !group_files[brush_groups[b]])
+                {
+                    group_files[brush_groups[b]] = tmpfile();
+                }
+            }
         }
 
         if (have_brushes && settings.map_brushes)
@@ -2962,6 +3877,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                     continue;
                 }
                 lookup.add(planes);
+                if (m == 0 && is_structural(material_contents(bsp, bsp->array<Brush>(BRUSHES)[b].material_id)))
+                {
+                    structural.push_back(SolidBrush(planes));
+                }
                 brush_total++;
 
                 std::vector<Position> side_points;
@@ -3001,8 +3920,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                     continue;
                 }
 
-                fprintf(output, "// brush %u\n{\n", brush_i);
-                brush_i++;
+                // a brush of a cullgroup is written into its entity
+                int group = (m == 0 && b < brush_groups.size()) ? brush_groups[b] : -1;
+                FILE *target = (group >= 0 && group_files[group]) ? group_files[group] : output;
+                fprintf(target, "// brush %u\n{\n", group >= 0 ? group_brush_counts[group]++ : brush_i++);
 
                 if (settings.map_layers && settings.map_version > 2)
                 {
@@ -3020,15 +3941,25 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                             break;
                         }
                     }
-                    fprintf(output, tool ? "layer \"Brushes/Tools\"\n" : "layer \"Brushes\"\n");
+                    fprintf(target, tool ? "layer \"Brushes/Tools\"\n" : "layer \"Brushes\"\n");
                 }
 
                 for (size_t i = 0; i < side_materials.size(); i++)
                 {
-                    write_brush(output, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]), side_textures[i].empty() ? NULL : &side_textures[i][0]);
+                    write_brush(target, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]), side_textures[i].empty() ? NULL : &side_textures[i][0]);
                 }
 
-                fprintf(output, "}\n");
+                fprintf(target, "}\n");
+            }
+
+            // the cell portals (world only)
+            if (m == 0 && settings.map_version == 1)
+            {
+                if (settings.map_portals)
+                {
+                    portals_written = write_portal_brushes(bsp, output, settings, structural, brush_i);
+                }
+                occluders_written = write_occluder_brushes(bsp, output, settings, brush_i);
             }
 
             // the compiler removes the origin brush and stores its center in the "origin" key;
@@ -3062,21 +3993,54 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         {
             if (bsp->cod_version == 1)
             {
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, origin, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, origin, soup_groups, -1, triangles_written, triangles_skipped);
             }
             else if (bsp->cod_version == 2)
             {
-                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, origin, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, origin, soup_groups, -1, triangles_written, triangles_skipped);
             }
         }
 
         fprintf(output, "}\n");
+
+        // the cullgroups of the world, each a func_cullgroup entity with its patches (brush faces
+        // stay with their brushes in the world)
+        if (m == 0 && bsp->cod_version == 1 && have_triangles && settings.map_triangles)
+        {
+            for (unsigned int g = 0; g < cullgroup_count; g++)
+            {
+                fprintf(output, "// entity %u\n{\n\"classname\" \"func_cullgroup\"\n", entity_i);
+                entity_i++;
+                if (group_files[g])
+                {
+                    char buffer[65536];
+                    size_t n;
+                    rewind(group_files[g]);
+                    while ((n = fread(buffer, 1, sizeof(buffer), group_files[g])) > 0)
+                    {
+                        fwrite(buffer, 1, n, output);
+                    }
+                    fclose(group_files[g]);
+                    group_files[g] = NULL;
+                }
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, origin, soup_groups, (int) g, triangles_written, triangles_skipped);
+                fprintf(output, "}\n");
+            }
+        }
     }
 
     restore_cursor_position();
     printf("100.0%%\n");
 
     printf("    %u brushes written, %u skipped, %u bevel / degenerate sides removed\n", brush_total - brush_failed, brush_failed, side_dropped);
+    if (portals_written)
+    {
+        printf("    %u portal brushes written\n", portals_written);
+    }
+    if (occluders_written || cullgroup_count)
+    {
+        printf("    %u occluder brushes, %u func_cullgroup entities written\n", occluders_written, cullgroup_count);
+    }
     if (!texture_sizes.empty())
     {
         printf("    %u brush faces with recovered texture alignment, %u without (not drawn, or image not found)\n", faces_aligned, faces_unaligned);

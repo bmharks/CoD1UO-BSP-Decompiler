@@ -25,3 +25,7 @@ layer_split = 1
 
 game_path = ""			-- folder with the game's .pk3 files (e.g. "C:/Program Files/Call of Duty/main");
 						-- needed to recover the texture alignment of brush faces (CoD1)
+
+map_portals = 0			-- CoD1: 1 rebuilds the cell portal brushes (common/portal), so the recompiled
+						-- map has cells like the original (better in-game performance); q3map then
+						-- aborts on some maps (mp_bocage, mp_neuville, trainstation). See readme.txt

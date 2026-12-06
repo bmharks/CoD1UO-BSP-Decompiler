@@ -275,6 +275,13 @@ int initialise_settings(Settings &settings, const char *filename)
         }
         lua_pop(lua_state, 1);
 
+        lua_getglobal(lua_state, "map_portals");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.map_portals = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
         ////////////////
 
     }

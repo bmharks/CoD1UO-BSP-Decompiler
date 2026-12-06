@@ -130,6 +130,12 @@ namespace BSP
         //lump_reference[32] = COLLISIONBORDERS;
         //lump_reference[33] = COLLISIONPARTS;
         //lump_reference[34] = COLLISIONAABBS;*/
+        lump_reference[ 9] = CULLGROUPS;
+        lump_reference[10] = CULLGROUPINDICES;
+        lump_reference[11] = PORTALVERTICES;
+        lump_reference[12] = OCCLUDER;
+        lump_reference[13] = OCCLUDERPLANES;
+        lump_reference[18] = PORTALS;
         lump_reference[24] = PATCHCOLLISIONS;
         lump_reference[25] = PATCHCOLLISIONVERTICES;
         lump_reference[26] = PATCHCOLLISIONINDICES;
@@ -156,6 +162,12 @@ namespace BSP
         //lumps[COLLISIONBORDERS] =   new Lump<CollisionBorder>;
         //lumps[COLLISIONPARTS] =     new Lump<CollisionPart>;
         //lumps[COLLISIONAABBS] =     new Lump<CollisionAABB>;*/
+        lumps[CULLGROUPS] =             new Lump<Cullgroup>;
+        lumps[CULLGROUPINDICES] =       new Lump<CullgroupIndex>;
+        lumps[PORTALVERTICES] =         new Lump<PortalVertex>;
+        lumps[OCCLUDER] =               new Lump<Occluder>;
+        lumps[OCCLUDERPLANES] =         new Lump<OccluderPlane>;
+        lumps[PORTALS] =                new Lump<Portal>;
         lumps[PATCHCOLLISIONS] =        new Lump<PatchCollision>;
         lumps[PATCHCOLLISIONVERTICES] = new Lump<PatchCollisionVertex>;
         lumps[PATCHCOLLISIONINDICES] =  new Lump<PatchCollisionIndex>;

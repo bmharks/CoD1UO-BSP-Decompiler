@@ -191,6 +191,26 @@ namespace BSP
         fprintf(output, "%6u %6u %6u %6u %6u %6u", material_id, flags, width, height, vertex_offset, index_offset);
     }
 
+    void Cullgroup::write(FILE *output) const
+    {
+        fprintf(output, "%12g %12g %12g %12g %12g %12g %6u %6u", mins[0], mins[1], mins[2], maxs[0], maxs[1], maxs[2], first_soup, soup_count);
+    }
+
+    void CullgroupIndex::write(FILE *output) const
+    {
+        fprintf(output, "%6u", cullgroup);
+    }
+
+    void Occluder::write(FILE *output) const
+    {
+        fprintf(output, "%6u %6u %6u %6u %6u %6u", first_plane, plane_count, edge_count, first_edge, first_point, point_count);
+    }
+
+    void OccluderPlane::write(FILE *output) const
+    {
+        fprintf(output, "%6u", plane);
+    }
+
     void PatchCollisionVertex::write(FILE *output) const
     {
         fprintf(output, "%12g %12g %12g", position[0], position[1], position[2]);

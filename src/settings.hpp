@@ -35,6 +35,7 @@ struct Settings
     bool layer_split;
 
     std::string game_path; // folder with the game's .pk3 files (texture sizes)
+    bool map_portals;      // CoD1: rebuild the cell portal brushes
 
     Settings() :
         pause(false),
@@ -61,7 +62,8 @@ struct Settings
         caulk_tool_brushes(false),
         caulk_triangles(false),
 
-        layer_split(false)
+        layer_split(false),
+        map_portals(false)
     {
     }
 };
