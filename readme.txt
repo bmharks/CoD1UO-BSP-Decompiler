@@ -333,6 +333,13 @@ thick portal brush again (write_portal_brushes in src/map.cpp):
   into it, up to 16 units, until it is inside structural brushes (or another
   portal's body) along its whole length, corners included. Edges in open
   space stay where they are.
+- Each edge is moved on its own, so where two moved edges meet the brush
+  corner can end up past the end of both walls (hurtgen bunker doors: the
+  side moved into the door frame, the top into the ceiling, and the corner
+  sat in the gap above the ceiling). q3map then finds the same cell on both
+  sides and ignores the portal, and the door cannot be seen through. After
+  fitting, the corners are checked; at a corner outside the walls one of the
+  moved edges goes back (both if one is not enough).
 - Two pieces of an opening in the same plane can leave a sliver between them
   (one edge clipped by a sloped brush): the edge is moved onto the
   neighbour's edge.
@@ -342,7 +349,9 @@ thick portal brush again (write_portal_brushes in src/map.cpp):
 Results (q3map -samplesize 16 -blocksize 0, cells matched by bounds):
 mp_harbor all 18 cells and 142/142 portals (plus 2 empty slivers), mp_pavlov
 20/20, mp_ship 40/40, mp_brecourt 10/10, mp_powcamp 6/6, mp_stalingrad,
-mp_rocket, mp_railyard, mp_hurtgen all cells; mp_foy 98 of 99 (100 cells),
+mp_rocket, mp_railyard, mp_hurtgen all cells; with the corner check
+hurtgen, rocket, mp_hurtgen, mp_rocket, mp_stalingrad and mp_foy also get
+every portal polygon the original has (hurtgen 54/54, was 48); mp_foy 98 of 99 (100 cells),
 mp_dawnville 27 of 29, mp_tigertown 41 of 46. Where cells are missing, a
 cell leaks into its neighbour ("has the same cell on both sides" warnings).
 Known causes: brushes the compiler did not keep in the brush lump (visual
