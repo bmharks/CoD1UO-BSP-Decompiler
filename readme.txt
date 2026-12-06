@@ -283,10 +283,13 @@ Limitations
   has a single cell, so the engine has no cells to cull with (it compiles and
   plays, but draws more than the original). With map_portals = 1 the portal
   brushes are rebuilt (see "How cell portals are rebuilt") and most maps get
-  their cells back, but q3map aborts on mp_bocage, mp_neuville and
-  trainstation ("bad portals" or "triangulation failed"). Try 1 first; if
-  q3map aborts, go back to 0. Occluders and func_cullgroup entities are
-  always written.
+  their cells back, but q3map aborts on mp_bocage, mp_dawnville, mp_neuville
+  and trainstation ("bad portals" or "triangulation failed"), and on many
+  maps some portals are dropped. A dropped portal is worse than none: that
+  doorway cannot be seen through from either side. Use 1 only on maps that
+  compile without "has the same cell on both sides" warnings; otherwise
+  use 0. See "Fixing the remaining portal failures". Occluders and
+  func_cullgroup entities are always written.
 - flare warns "Couldn't derive lightmap <-> vertex equations for poly at
   (x, y, z)" for 251 polygons on mp_harbor. 217 of them (86 %) are
   common/blackish, a black filler texture where the lightmap cannot show.
@@ -361,6 +364,87 @@ portals whose body cuts surfaces q3map then cannot triangulate.
 Things that did not work: thinner portal brushes (4 or 2 units: more
 failures); putting the body on the side with less geometry (q3map cares
 which way the portal face points: mp_harbor broke).
+
+Fixing the remaining portal failures
+------------------------------------
+
+Not fixed yet. These notes are what is known so far.
+
+Where things stand (map_portals = 1, BSP stage only, q3map -samplesize 16
+-blocksize 0). "Warnings" counts "has the same cell on both sides" warnings
+(one per dropped portal); "portals" is portal polygons in lump 18, original /
+recompiled:
+
+  no warnings, all portals    credits, hurtgen, mp_brecourt, mp_foy, mp_harbor,
+                              mp_hurtgen, mp_pavlov, mp_powcamp, mp_rocket,
+                              mp_ship, mp_stalingrad, pegasusday,
+                              pegasusnight, powcamp, redsquare, rocket, ship,
+                              stalingrad, training
+  1 - 3 warnings              berlin 1, brecourt 2, mp_railyard 1, pathfinder
+                              2, pavlov 1, railyard 1, tankdrivecountry 3,
+                              tankdrivetown 2
+  more                        airfield 11 (72/94), burnville 23 (224/270),
+                              mp_carentan 25 (240/290), mp_chateau 6, mp_depot
+                              6, mp_tigertown 23 (428/474)
+  no BSP because of portals   mp_bocage (3 bad portals, 6 warnings),
+                              mp_dawnville (1 bad portal, 15 warnings; the bad
+                              portal is new with the corner check),
+                              mp_neuville (triangulation failed, 47 warnings),
+                              trainstation (triangulation failed)
+  no BSP for other reasons    carride, truckride (MAX_MAP_LIGHTING at
+                              samplesize 16), chateau, dam, dawnville, factory,
+                              sewer (triangulation failed; most of these fail
+                              without portals too, see the test results)
+
+What a warning means: q3map floods the cells with the portal brushes as
+walls, then looks at the cells on both sides of each portal brush. If the
+cell leaks around the brush, or the brush itself reaches into a third space,
+both sides come out the same and the portal is dropped. The warning gives a
+point on the portal face and "entity 0 brush N"; N matches the "// brush N"
+comment in the .map.
+
+How to find the cause of one warning (the hurtgen doors took one pass):
+
+1. Compile the BSP stage only (seconds for most maps) and collect the
+   warnings.
+2. Cut the brush back to the plain stored polygon (portal face exactly the
+   polygon, 8 units deep, no edges moved) by editing the .map, and compile
+   again. If the warning goes away, the fitting in write_portal_brushes is
+   at fault (as with the corner problem above), and that is usually a cheap
+   fix. Doing this for every warning of every map would sort the warnings
+   into "fitting" and "geometry" in one go; a setting that writes the plain
+   polygons would make that easy.
+3. If the plain polygon fails as well, find the leak. q3map writes
+   <map>.prt next to the BSP: line 2 is the cluster count, line 3 the portal
+   count, then one line per vis portal: point count, cluster A, cluster B,
+   and the points "( x y z )". Find the clusters on both sides of the portal
+   brush, leave out the vis portals inside the brush, and search for a path
+   between them; the path shows where the cell leaks. Vis portals exist only
+   between structural leaves, so detail brushes and patches never block it.
+4. Compare cells with the original: lump 17 entries are 52 bytes (bounds
+   as 6 floats, then 7 ints), lump 18 entries 16 bytes (plane, cell it leads
+   to, first vertex, vertex count), lump 11 vertices 3 floats. Cells match
+   when their bounds agree within about 1.5 units. A missing cell is one
+   that merged with its neighbour through the leak.
+
+Causes found so far, or suspected:
+
+- Brush fitting (fixed: corners outside the walls; see above). Step 2
+  shows whether any others are left.
+- Lost structural geometry: visual-only brushes are not in the brush lump
+  at all; they come back as patches, which do not seal cells. Where such a
+  piece closed a cell, the cell leaks around the portal. A fix would rebuild
+  sealing brushes (e.g. caulk brushes behind those surfaces, or brushes from
+  their draw triangles); it is not known whether q3map then compiles them
+  cleanly. Probably the largest group on the maps with many warnings, but
+  that is a guess until the warnings are sorted.
+- Portal bodies cutting surfaces into pieces q3map cannot triangulate
+  (mp_neuville, trainstation). Not investigated; a thinner body or the body
+  on the other side might avoid it for single portals (but see "Things that
+  did not work").
+- "bad portals" (mp_bocage, mp_dawnville): not investigated. The original
+  mp_bocage has overlapping portals of the same plane, which are cut against
+  each other (above); the mp_dawnville one appeared with the corner check.
 
 Occluders and cullgroups
 ------------------------
