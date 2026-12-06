@@ -92,20 +92,35 @@ unsigned int TextureSizes::load(const std::string &folder)
         return 0;
     }
 
-    // pk3 files are read in name order; a later file overrides an earlier one, like the game does
-    std::vector<std::string> files;
-    for (fs::directory_iterator it(folder); it != fs::directory_iterator(); ++it)
+    // pk3 files are read in name order; a later file overrides an earlier one, like the game does.
+    // q3map -game uo also reads United Offensive's uo folder after main: it is read too, as a
+    // folder inside the game path (paks/uo) or next to it (Call of Duty/main and Call of Duty/uo).
+    std::vector<fs::path> folders(1, fs::path(folder));
+    fs::path inside = fs::path(folder) / "uo", beside = fs::absolute(fs::path(folder)).parent_path() / "uo";
+    if (fs::is_directory(inside))
     {
-        if (fs::is_regular_file(it->status()) && lower(it->path().extension().string()) == ".pk3")
-        {
-            files.push_back(it->path().string());
-        }
+        folders.push_back(inside);
     }
-    std::sort(files.begin(), files.end());
-
-    for (size_t i = 0; i < files.size(); i++)
+    else if (lower(fs::absolute(fs::path(folder)).filename().string()) != "uo" && fs::is_directory(beside))
     {
-        index(files[i]);
+        folders.push_back(beside);
+    }
+    for (size_t f = 0; f < folders.size(); f++)
+    {
+        std::vector<std::string> files;
+        for (fs::directory_iterator it(folders[f]); it != fs::directory_iterator(); ++it)
+        {
+            if (fs::is_regular_file(it->status()) && lower(it->path().extension().string()) == ".pk3")
+            {
+                files.push_back(it->path().string());
+            }
+        }
+        std::sort(files.begin(), files.end());
+
+        for (size_t i = 0; i < files.size(); i++)
+        {
+            index(files[i]);
+        }
     }
 
     for (std::map<std::string, Entry>::const_iterator it = shader_files.begin(); it != shader_files.end(); it++)
@@ -385,7 +400,12 @@ bool TextureSizes::get(const std::string &material, unsigned int &width, unsigne
     }
     if (it == entries.end())
     {
-        return false;
+        // q3map does not find the image either (some materials of the original maps have none,
+        // e.g. crates/wood@tancrate1a_weathered_np on mp_harbor) and takes its default size
+        width = height = MISSING_IMAGE_SIZE;
+        cache[key] = std::make_pair(width, height);
+        missing++;
+        return true;
     }
 
     // the image header is at the start; JPEG frame headers can follow large metadata

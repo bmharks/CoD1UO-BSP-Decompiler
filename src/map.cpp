@@ -5049,7 +5049,11 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     }
     if (!texture_sizes.empty())
     {
-        printf("    %u brush faces with recovered texture alignment, %u without (not drawn, or image not found)\n", faces_aligned, faces_unaligned);
+        printf("    %u brush faces with recovered texture alignment, %u without (not drawn, or image unreadable)\n", faces_aligned, faces_unaligned);
+        if (texture_sizes.missing)
+        {
+            printf("    %u materials have no image in the .pk3 files: aligned for q3map's default size (%ux%u)\n", texture_sizes.missing, TextureSizes::MISSING_IMAGE_SIZE, TextureSizes::MISSING_IMAGE_SIZE);
+        }
     }
     if (!curves.curves.empty())
     {

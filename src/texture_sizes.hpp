@@ -13,8 +13,12 @@ public:
     // indexes all .pk3 files in the folder; returns the number of texture images found
     unsigned int load(const std::string &folder);
 
-    // size of the image of a material ("textures/..."), false if it is not known
+    // size of the image of a material ("textures/..."), false if it cannot be read; a material
+    // without an image gets the size q3map gives it, MISSING_IMAGE_SIZE
     bool get(const std::string &material, unsigned int &width, unsigned int &height);
+
+    static const unsigned int MISSING_IMAGE_SIZE = 64;
+    unsigned int missing = 0; // materials without an image so far
 
     bool empty() const
     {
