@@ -161,6 +161,59 @@ rocket 8428 -> 7433. Still far more than the original source maps: the
 compiler simplifies and splits the grids, so most of them cannot be recovered.
 
 
+How curves are rebuilt
+----------------------
+
+The collision lump keeps the control grid of every colliding curve (lump 24
+entries with flags 0, control points in lump 25; see "CoD1 patch collision
+lumps" below): on mp_foy 350 of the source's 361 curves, the same sizes. It
+does not keep the control points' texture coordinates and vertex colours.
+Those are fitted from the draw triangles (CurveSet in src/map.cpp):
+
+- The draw triangles of each soup are split into connected pieces (shared
+  vertices). A piece of the curve's material whose vertices all lie on the
+  bezier surface, and whose triangles face along it (not the cap of a
+  cylinder, whose vertices are all on the rim), belongs to the curve. q3map
+  adds the vertices of touching surfaces to the edges (T-junctions); those
+  may be up to 1 unit off and are not used for the fit.
+- Each vertex gets its (u, v) on the curve; on closed curves the seam has two,
+  and each triangle takes the ones closest together. q3map tessellates at
+  fractions of 1/2^n per bezier block but rounds the vertex positions, so the
+  parameters are snapped to 1/16.
+- s, t and the colour are linear in the control point values: a least squares
+  fit. Points no vertex decides (q3map does not subdivide flat directions) are
+  set by a weak regularisation: no twist (s along one direction, t along the
+  other, as in the source maps), then the middle of the neighbours.
+- The compiler adds a whole number to s and t per surface, and a curve is
+  often several surfaces. Pieces are added outwards from the first one; each
+  takes the whole number shift of a vertex it shares with the pieces before.
+- A curve is written only if the fit reproduces every vertex (s, t within
+  0.001, colour within 2), stays in their range between them, and all of its
+  pieces connect. Otherwise its triangles stay terrain patches. The written
+  curve's triangles are not written again.
+
+The source map transposes the grid: patchDef5 ( 9 3 ... ) has 9 rows of 3
+points where lump 24 stores 3 rows of 9. The header written is
+( rows columns 0 0 0 lightmap_sample_size 8 ). The source has 0 or 134217728
+(detail) as contents, with no pattern by material, and 2, 4 or 8 in the last
+field (the curve's subdivision; 8 = coarsest), which cannot be told from the
+BSP for curves that are not visibly bent.
+
+mp_foy: 217 of 350 curves written. Compared with MP_FOY.MAP (evaluated at
+4 points per block), 203 have the same texture coordinates and colours and
+the rest differ by at most 0.26 textures, except one colour at a corner no
+vertex covers. In the recompiled BSP 41142 triangles match the original's
+texture coordinates within half a texel (41220 without curves); the
+differences come from two nearly collapsed planks, whose vertices do not fix
+the parameters. The 133 left as terrain: pieces with texture seams, pieces
+that do not connect, and curves whose triangles q3map merged with other
+surfaces. Curves with a tool material (nodraw surface flag, e.g. caulk on
+dam) are written with projected texture coordinates; mp_foy has none, its
+common/cliponeway curves are drawn. Curves of a drawn material without any
+triangles (culled by the compiler, e.g. 4 on airfield) are left out: written,
+they would be drawn.
+
+
 How brush texture alignment is recovered
 ----------------------------------------
 
@@ -244,12 +297,12 @@ Limitations
   checked whether the original compile warned about the same polygons.
 - Only CoD1 / UO output (map_version 1) was tested. The CoD2+ output (mesh
   triangles, map_version 2-5) is unchanged in format and untested.
-- Terrain and curves are written as patchTerrainDef3 grids and strips, still
-  3-4 times as many patches as the original. The original source maps use
-  larger grids, and curve patches (patchDef5) for things like pipes and trims.
-  The curve control points are in the BSP (collision lump, see below) but are
-  not used to write patchDef5 curves yet; that would also restore the curves'
-  lightmaps and LOD.
+- Terrain is written as patchTerrainDef3 grids and strips, still 3-4 times
+  as many patches as the original; the original source maps use larger grids.
+- Curves (patchDef5) come back only where they collided in the original
+  (only those are in the collision lump) and their draw triangles can be
+  fitted exactly, about 60 % of them (see "How curves are rebuilt"). The
+  others stay terrain patches, drawn the same but without the curve's LOD.
 - Visual-only brushes (not colliding, e.g. 5257 stair risers in training) are
   not in the brush lump at all; they come back as terrain patches.
 - The Windows Code::Blocks project was not rebuilt. src/settings.cpp now
@@ -403,6 +456,11 @@ with the real shaders and collmaps loaded. Command: q3map -game uo
   failures are those below.
 - With map_portals = 1: 35 of 44. mp_bocage, mp_neuville and trainstation
   fail as well.
+- With curves (patchDef5): still 38 of 44, the same six failures. 9378
+  curves written on the 44 maps (57 % of the colliding curves), 7154 left as
+  terrain. Drawn area as before (rocket 82 % vs.
+  85 %: q3map merges the large downward facing snow fill surfaces
+  differently; it was off before as well).
 
 Still failing, all with "triangulation failed" (q3map's merged coplanar
 terrain polygons; see "q3map merges coplanar terrain" above):

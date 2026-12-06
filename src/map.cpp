@@ -810,6 +810,846 @@ namespace
     const double CollisionLookup::DISTANCE = 1.0;
 
     ////////////////////////////////////////////////////////////////
+    // Curves (CoD1 patchDef5)
+    ////////////////////////////////////////////////////////////////
+    //
+    // The collision lumps keep the control grid of every solid curve of the original map, but not
+    // the texture coordinates and vertex colours of its control points. q3map tessellates a curve
+    // into draw triangles whose vertices carry the st and colour of their spot on the bezier
+    // surface; those are linear in the control point values, so they are fitted (least squares)
+    // from the draw triangles that lie on the curve. The covered triangles are then not written
+    // as terrain. A curve whose triangles cannot be fitted exactly (texture seams, collapsed
+    // control rows) is left as terrain.
+
+    const unsigned int SURF_NODRAW = 0x80; // material surface flags
+
+    struct Curve
+    {
+        unsigned int material_id;
+        unsigned int width, height;      // as stored: height rows of width control points
+        std::vector<Position> control;   // height * width
+        std::vector<double> values;      // per control point: s, t, r, g, b, a
+        int soup;                        // the soup it is written with; -1: not drawn
+        bool skip;                       // drawn, but not fitted (left as terrain)
+    };
+
+    class CurveSet
+    {
+    public:
+        static const double EPS;        // max. distance of a draw vertex to the curve to be fitted
+        static const double TJUNCTION;  // max. distance of other vertices of its triangles (q3map adds
+                                        // the vertices of surfaces that touch it to its edges)
+        static const double TOLERANCE_ST;
+        static const double TOLERANCE_COLOUR;
+        static const int GRID = 8;      // search steps per bezier block
+        static const int CHANNELS = 6;
+
+        std::vector<Curve> curves;
+        std::unordered_map<unsigned int, std::vector<unsigned int> > soup_curves; // soup -> curves
+        std::set<unsigned int> claimed;  // draw triangles (index into DRAWINDICES) of the curves
+        unsigned int fitted, undrawn, skipped;
+
+        CurveSet() :
+            fitted(0),
+            undrawn(0),
+            skipped(0)
+        {
+        }
+
+        static void weights(const Curve &curve, double u, double v, unsigned int index[9], double weight[9], double du[9] = NULL, double dv[9] = NULL)
+        {
+            int nu = (curve.width - 1) / 2, nv = (curve.height - 1) / 2;
+            int bu = std::min((int) floor(u), nu - 1), bv = std::min((int) floor(v), nv - 1);
+            bu = std::max(bu, 0);
+            bv = std::max(bv, 0);
+            double tu = u - bu, tv = v - bv;
+            double wu[3] = { (1 - tu) * (1 - tu), 2 * tu * (1 - tu), tu * tu };
+            double wv[3] = { (1 - tv) * (1 - tv), 2 * tv * (1 - tv), tv * tv };
+            double gu[3] = { -2 * (1 - tu), 2 - 4 * tu, 2 * tu };
+            double gv[3] = { -2 * (1 - tv), 2 - 4 * tv, 2 * tv };
+            for (int y = 0; y < 3; y++)
+            {
+                for (int x = 0; x < 3; x++)
+                {
+                    index[y * 3 + x] = (2 * bv + y) * curve.width + 2 * bu + x;
+                    weight[y * 3 + x] = wv[y] * wu[x];
+                    if (du)
+                    {
+                        du[y * 3 + x] = wv[y] * gu[x];
+                        dv[y * 3 + x] = gv[y] * wu[x];
+                    }
+                }
+            }
+        }
+
+        static Position point(const Curve &curve, double u, double v, Vector *du = NULL, Vector *dv = NULL)
+        {
+            unsigned int index[9];
+            double weight[9], wu[9], wv[9];
+            weights(curve, u, v, index, weight, wu, wv);
+            Position p(0, 0, 0);
+            Vector a(0, 0, 0), b(0, 0, 0);
+            for (int i = 0; i < 9; i++)
+            {
+                p = p + curve.control[index[i]] * weight[i];
+                a = a + curve.control[index[i]] * wu[i];
+                b = b + curve.control[index[i]] * wv[i];
+            }
+            if (du)
+            {
+                *du = a;
+                *dv = b;
+            }
+            return p;
+        }
+
+        // the (u, v) parameters at which the curve passes through a point; several where the
+        // curve touches itself (closed loops, collapsed control rows)
+        static void locate(const Curve &curve, const Position &p, std::vector<std::pair<double, double> > &found)
+        {
+            found.clear();
+            int nu = (curve.width - 1) / 2, nv = (curve.height - 1) / 2;
+            int cu = nu * GRID + 1, cv = nv * GRID + 1;
+            std::vector<double> distance(cu * cv);
+            for (int i = 0; i < cu; i++)
+            {
+                for (int j = 0; j < cv; j++)
+                {
+                    Vector d = point(curve, (double) i / GRID, (double) j / GRID) - p;
+                    distance[i * cv + j] = dot(d, d);
+                }
+            }
+            for (int i = 0; i < cu && found.size() < 6; i++)
+            {
+                for (int j = 0; j < cv && found.size() < 6; j++)
+                {
+                    double d = distance[i * cv + j];
+                    bool minimum = true;
+                    for (int a = -1; a <= 1 && minimum; a++)
+                    {
+                        for (int b = -1; b <= 1; b++)
+                        {
+                            int x = i + a, y = j + b;
+                            if ((a || b) && x >= 0 && y >= 0 && x < cu && y < cv && distance[x * cv + y] < d)
+                            {
+                                minimum = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!minimum)
+                    {
+                        continue;
+                    }
+
+                    // Gauss-Newton
+                    double u = (double) i / GRID, v = (double) j / GRID;
+                    for (int it = 0; it < 12; it++)
+                    {
+                        Vector du, dv;
+                        Vector f = point(curve, u, v, &du, &dv) - p;
+                        double a11 = dot(du, du), a12 = dot(du, dv), a22 = dot(dv, dv);
+                        double b1 = -dot(du, f), b2 = -dot(dv, f);
+                        double det = a11 * a22 - a12 * a12;
+                        double su, sv;
+                        if (fabs(det) > 1e-12 * (a11 * a22 + 1e-30))
+                        {
+                            su = (b1 * a22 - b2 * a12) / det;
+                            sv = (a11 * b2 - a12 * b1) / det;
+                        }
+                        else if (a11 + a22 > 1e-12)
+                        {
+                            // degenerate direction: step along the gradient only
+                            su = b1 / (a11 + a22);
+                            sv = b2 / (a11 + a22);
+                        }
+                        else
+                        {
+                            break;
+                        }
+                        u = std::max(0.0, std::min((double) nu, u + su));
+                        v = std::max(0.0, std::min((double) nv, v + sv));
+                        if (fabs(su) + fabs(sv) < 1e-9)
+                        {
+                            break;
+                        }
+                    }
+                    if ((point(curve, u, v) - p).length() > TJUNCTION)
+                    {
+                        continue;
+                    }
+                    bool duplicate = false;
+                    for (size_t k = 0; k < found.size(); k++)
+                    {
+                        duplicate = duplicate || (fabs(found[k].first - u) + fabs(found[k].second - v) < 1e-3);
+                    }
+                    if (!duplicate)
+                    {
+                        found.push_back(std::make_pair(u, v));
+                    }
+                }
+            }
+        }
+
+        static double snap(double parameter)
+        {
+            double snapped = floor(parameter * 16.0 + 0.5) / 16.0;
+            return (fabs(snapped - parameter) < 0.02) ? snapped : parameter;
+        }
+
+        struct Sample
+        {
+            double u, v;
+            Position position;
+            double value[CHANNELS];
+        };
+
+        // least squares control point values; a weak regularisation decides the points the
+        // triangles do not (flat directions are tessellated without their middle points)
+        static void solve(const Curve &curve, const std::vector<Sample> &samples, std::vector<double> &result)
+        {
+            unsigned int n = curve.width * curve.height;
+            std::vector<double> matrix(n * n, 0.0), rhs(n * CHANNELS, 0.0);
+            for (size_t s = 0; s < samples.size(); s++)
+            {
+                unsigned int index[9];
+                double weight[9];
+                weights(curve, samples[s].u, samples[s].v, index, weight);
+                for (int a = 0; a < 9; a++)
+                {
+                    for (int b = 0; b < 9; b++)
+                    {
+                        matrix[index[a] * n + index[b]] += weight[a] * weight[b];
+                    }
+                    for (int c = 0; c < CHANNELS; c++)
+                    {
+                        rhs[index[a] * CHANNELS + c] += weight[a] * samples[s].value[c];
+                    }
+                }
+            }
+
+            // texture coordinates usually follow the rows and columns separately (s along one,
+            // t along the other): no twist. Weaker, each point is pulled to the middle of its
+            // neighbours, which decides what the twist leaves open (a column without vertices).
+            const double TWIST = 1e-6, BEND = 1e-9; // squared weights
+            for (unsigned int y = 0; y < curve.height; y++)
+            {
+                for (unsigned int x = 0; x < curve.width; x++)
+                {
+                    if (x + 1 < curve.width && y + 1 < curve.height)
+                    {
+                        unsigned int index[4] = { y * curve.width + x, y * curve.width + x + 1, (y + 1) * curve.width + x, (y + 1) * curve.width + x + 1 };
+                        double row[4] = { 1.0, -1.0, -1.0, 1.0 };
+                        for (int a = 0; a < 4; a++)
+                        {
+                            for (int b = 0; b < 4; b++)
+                            {
+                                matrix[index[a] * n + index[b]] += TWIST * row[a] * row[b];
+                            }
+                        }
+                    }
+                    for (int direction = 0; direction < 2; direction++)
+                    {
+                        unsigned int index[3];
+                        if (direction == 0 && x >= 1 && x + 1 < curve.width)
+                        {
+                            index[0] = y * curve.width + x - 1; index[1] = y * curve.width + x; index[2] = y * curve.width + x + 1;
+                        }
+                        else if (direction == 1 && y >= 1 && y + 1 < curve.height)
+                        {
+                            index[0] = (y - 1) * curve.width + x; index[1] = y * curve.width + x; index[2] = (y + 1) * curve.width + x;
+                        }
+                        else
+                        {
+                            continue;
+                        }
+                        double row[3] = { -0.5, 1.0, -0.5 };
+                        for (int a = 0; a < 3; a++)
+                        {
+                            for (int b = 0; b < 3; b++)
+                            {
+                                matrix[index[a] * n + index[b]] += BEND * row[a] * row[b];
+                            }
+                        }
+                    }
+                }
+            }
+            for (unsigned int i = 0; i < n; i++)
+            {
+                matrix[i * n + i] += 1e-13;
+            }
+
+            // Gaussian elimination with partial pivoting
+            for (unsigned int col = 0; col < n; col++)
+            {
+                unsigned int pivot = col;
+                for (unsigned int r = col + 1; r < n; r++)
+                {
+                    if (fabs(matrix[r * n + col]) > fabs(matrix[pivot * n + col]))
+                    {
+                        pivot = r;
+                    }
+                }
+                if (pivot != col)
+                {
+                    for (unsigned int k = 0; k < n; k++)
+                    {
+                        std::swap(matrix[col * n + k], matrix[pivot * n + k]);
+                    }
+                    for (int c = 0; c < CHANNELS; c++)
+                    {
+                        std::swap(rhs[col * CHANNELS + c], rhs[pivot * CHANNELS + c]);
+                    }
+                }
+                double diagonal = matrix[col * n + col];
+                for (unsigned int r = col + 1; r < n; r++)
+                {
+                    double factor = matrix[r * n + col] / diagonal;
+                    if (factor == 0.0)
+                    {
+                        continue;
+                    }
+                    for (unsigned int k = col; k < n; k++)
+                    {
+                        matrix[r * n + k] -= factor * matrix[col * n + k];
+                    }
+                    for (int c = 0; c < CHANNELS; c++)
+                    {
+                        rhs[r * CHANNELS + c] -= factor * rhs[col * CHANNELS + c];
+                    }
+                }
+            }
+            result.assign(n * CHANNELS, 0.0);
+            for (int r = (int) n - 1; r >= 0; r--)
+            {
+                for (int c = 0; c < CHANNELS; c++)
+                {
+                    double sum = rhs[r * CHANNELS + c];
+                    for (unsigned int k = r + 1; k < n; k++)
+                    {
+                        sum -= matrix[r * n + k] * result[k * CHANNELS + c];
+                    }
+                    result[r * CHANNELS + c] = sum / matrix[r * n + r];
+                }
+            }
+        }
+
+        static void evaluate(const Curve &curve, const std::vector<double> &values, double u, double v, double out[CHANNELS])
+        {
+            unsigned int index[9];
+            double weight[9];
+            weights(curve, u, v, index, weight);
+            for (int c = 0; c < CHANNELS; c++)
+            {
+                out[c] = 0.0;
+                for (int i = 0; i < 9; i++)
+                {
+                    out[c] += weight[i] * values[index[i] * CHANNELS + c];
+                }
+            }
+        }
+
+        // the fit reproduces the vertices; with range, it also stays within their values
+        static bool fits(const Curve &curve, const std::vector<Sample> &samples, const std::vector<double> &values, bool range)
+        {
+            // between the triangles' vertices the values stay in their range (where the vertices do
+            // not decide the parameters, e.g. nearly collapsed curves, the fit can run away)
+            double low[CHANNELS], high[CHANNELS];
+            for (int c = 0; c < CHANNELS; c++)
+            {
+                low[c] = 1e30;
+                high[c] = -1e30;
+                for (size_t s = 0; s < samples.size(); s++)
+                {
+                    low[c] = std::min(low[c], samples[s].value[c]);
+                    high[c] = std::max(high[c], samples[s].value[c]);
+                }
+                double margin = (c < 2) ? 0.1 * (high[c] - low[c]) + 0.05 : 4.0;
+                low[c] -= margin;
+                high[c] += margin;
+            }
+            int nu = (curve.width - 1) / 2, nv = (curve.height - 1) / 2;
+            if (!range)
+            {
+                nu = nv = 0;
+            }
+            std::vector<bool> covered(nu * nv, false); // bezier blocks with vertices
+            for (size_t s = 0; range && s < samples.size(); s++)
+            {
+                int bu = std::max(0, std::min((int) floor(samples[s].u), nu - 1)), bv = std::max(0, std::min((int) floor(samples[s].v), nv - 1));
+                covered[bv * nu + bu] = true;
+            }
+            for (int i = 0; range && i <= nu * GRID; i++)
+            {
+                for (int j = 0; j <= nv * GRID; j++)
+                {
+                    int bu = std::min(i / GRID, nu - 1), bv = std::min(j / GRID, nv - 1);
+                    if (!covered[bv * nu + bu])
+                    {
+                        continue;
+                    }
+                    double out[CHANNELS];
+                    evaluate(curve, values, (double) i / GRID, (double) j / GRID, out);
+                    for (int c = 0; c < CHANNELS; c++)
+                    {
+                        if (out[c] < low[c] || out[c] > high[c])
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            for (size_t s = 0; s < samples.size(); s++)
+            {
+                double out[CHANNELS];
+                evaluate(curve, values, samples[s].u, samples[s].v, out);
+                for (int c = 0; c < CHANNELS; c++)
+                {
+                    if (fabs(out[c] - samples[s].value[c]) > (c < 2 ? TOLERANCE_ST : TOLERANCE_COLOUR))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        struct Component
+        {
+            unsigned int soup;
+            std::vector<unsigned int> triangles; // index into DRAWINDICES
+            Position mins, maxs;
+            bool claimed;
+        };
+
+        static std::string lower(const char *text)
+        {
+            std::string result(text);
+            for (size_t i = 0; i < result.size(); i++)
+            {
+                result[i] = tolower(result[i]);
+            }
+            return result;
+        }
+
+        static unsigned int find(std::unordered_map<unsigned int, unsigned int> &parent, unsigned int x)
+        {
+            std::unordered_map<unsigned int, unsigned int>::iterator it = parent.find(x);
+            if (it == parent.end())
+            {
+                parent[x] = x;
+                return x;
+            }
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        void build(BSP_Handle *bsp)
+        {
+            if (!bsp->exists(PATCHCOLLISIONS) || !bsp->exists(PATCHCOLLISIONVERTICES))
+            {
+                return;
+            }
+            const PatchCollision *patches = bsp->array<PatchCollision>(PATCHCOLLISIONS);
+            const PatchCollisionVertex *points = bsp->array<PatchCollisionVertex>(PATCHCOLLISIONVERTICES);
+            unsigned int point_count = bsp->size(PATCHCOLLISIONVERTICES);
+            for (unsigned int i = 0; i < bsp->size(PATCHCOLLISIONS); i++)
+            {
+                const PatchCollision &patch = patches[i];
+                if (patch.flags != 0 || patch.width < 3 || patch.height < 3 || !(patch.width & 1) || !(patch.height & 1) || patch.index_offset + patch.width * patch.height > point_count)
+                {
+                    continue;
+                }
+                Curve curve;
+                curve.material_id = patch.material_id;
+                curve.width = patch.width;
+                curve.height = patch.height;
+                curve.soup = -1;
+                curve.skip = false;
+                for (unsigned int k = 0; k < patch.width * patch.height; k++)
+                {
+                    const float *p = points[patch.index_offset + k].position;
+                    curve.control.push_back(Position(p[0], p[1], p[2]));
+                }
+                curves.push_back(curve);
+            }
+            if (curves.empty())
+            {
+                return;
+            }
+
+            // the draw triangles, in connected pieces (one tessellated curve shares its vertices)
+            const DrawVertex1 *vertices = bsp->array<DrawVertex1>(DRAWVERTICES);
+            const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
+            const TriangleSoup *soups = bsp->array<TriangleSoup>(TRIANGLESOUPS);
+            unsigned int vertex_count = bsp->size(DRAWVERTICES), triangle_count = bsp->size(DRAWINDICES);
+
+            std::set<std::string> curve_materials;
+            for (size_t c = 0; c < curves.size(); c++)
+            {
+                curve_materials.insert(lower(material_name(bsp, curves[c].material_id)));
+            }
+
+            std::vector<Component> components;
+            std::unordered_map<std::string, std::vector<unsigned int> > by_material;
+            for (unsigned int s = 0; s < bsp->size(TRIANGLESOUPS); s++)
+            {
+                const TriangleSoup &soup = soups[s];
+                std::string material = lower(material_name(bsp, soup.material_id));
+                if ((soup.triangle_length % 3) || (soup.triangle_offset % 3) || !curve_materials.count(material))
+                {
+                    continue;
+                }
+                std::unordered_map<unsigned int, unsigned int> parent;
+                std::vector<unsigned int> valid;
+                for (unsigned int i = 0; i < soup.triangle_length / 3; i++)
+                {
+                    unsigned int t = soup.triangle_offset / 3 + i;
+                    if (t >= triangle_count)
+                    {
+                        break;
+                    }
+                    unsigned int v[3];
+                    bool ok = true;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        v[k] = soup.vertex_offset + indices[t].vertex[k];
+                        ok = ok && v[k] < vertex_count;
+                    }
+                    if (!ok)
+                    {
+                        continue;
+                    }
+                    unsigned int root = find(parent, v[0]);
+                    parent[find(parent, v[1])] = root;
+                    parent[find(parent, v[2])] = root;
+                    valid.push_back(t);
+                }
+                std::map<unsigned int, unsigned int> component_of;
+                for (size_t i = 0; i < valid.size(); i++)
+                {
+                    unsigned int t = valid[i];
+                    unsigned int root = find(parent, soup.vertex_offset + indices[t].vertex[0]);
+                    std::map<unsigned int, unsigned int>::iterator it = component_of.find(root);
+                    if (it == component_of.end())
+                    {
+                        Component component;
+                        component.soup = s;
+                        component.claimed = false;
+                        component.mins = Position(1e30, 1e30, 1e30);
+                        component.maxs = Position(-1e30, -1e30, -1e30);
+                        it = component_of.insert(std::make_pair(root, (unsigned int) components.size())).first;
+                        by_material[material].push_back(components.size());
+                        components.push_back(component);
+                    }
+                    Component &component = components[it->second];
+                    component.triangles.push_back(t);
+                    for (int k = 0; k < 3; k++)
+                    {
+                        Position p = vertex_position(vertices[soup.vertex_offset + indices[t].vertex[k]]);
+                        component.mins = Position(std::min(component.mins.x, p.x), std::min(component.mins.y, p.y), std::min(component.mins.z, p.z));
+                        component.maxs = Position(std::max(component.maxs.x, p.x), std::max(component.maxs.y, p.y), std::max(component.maxs.z, p.z));
+                    }
+                }
+            }
+
+            for (size_t c = 0; c < curves.size(); c++)
+            {
+                Curve &curve = curves[c];
+                Position mins(1e30, 1e30, 1e30), maxs(-1e30, -1e30, -1e30);
+                for (size_t k = 0; k < curve.control.size(); k++)
+                {
+                    const Position &p = curve.control[k];
+                    mins = Position(std::min(mins.x, p.x), std::min(mins.y, p.y), std::min(mins.z, p.z));
+                    maxs = Position(std::max(maxs.x, p.x), std::max(maxs.y, p.y), std::max(maxs.z, p.z));
+                }
+
+                std::vector<Sample> samples;
+                std::vector<unsigned int> accepted;
+                std::vector<std::pair<unsigned int, std::vector<Sample> > > pieces; // component, samples
+                bool near = false; // draw triangles of its material around it
+                const std::vector<unsigned int> &candidates = by_material[lower(material_name(bsp, curve.material_id))];
+                for (size_t ci = 0; ci < candidates.size(); ci++)
+                {
+                    Component &component = components[candidates[ci]];
+                    if (component.maxs.x >= mins.x - 1.0 && component.maxs.y >= mins.y - 1.0 && component.maxs.z >= mins.z - 1.0 &&
+                        component.mins.x <= maxs.x + 1.0 && component.mins.y <= maxs.y + 1.0 && component.mins.z <= maxs.z + 1.0)
+                    {
+                        near = true;
+                    }
+                    if (component.mins.x < mins.x - TJUNCTION || component.mins.y < mins.y - TJUNCTION || component.mins.z < mins.z - TJUNCTION ||
+                        component.maxs.x > maxs.x + TJUNCTION || component.maxs.y > maxs.y + TJUNCTION || component.maxs.z > maxs.z + TJUNCTION)
+                    {
+                        continue;
+                    }
+                    const TriangleSoup &soup = soups[component.soup];
+
+                    // all its vertices on the curve, each triangle at the parameters closest together
+                    std::unordered_map<unsigned int, std::vector<std::pair<double, double> > > located;
+                    std::vector<Sample> added;
+                    bool on = true;
+                    for (size_t i = 0; i < component.triangles.size() && on; i++)
+                    {
+                        unsigned int v[3];
+                        const std::vector<std::pair<double, double> > *found[3];
+                        for (int k = 0; k < 3 && on; k++)
+                        {
+                            v[k] = soup.vertex_offset + indices[component.triangles[i]].vertex[k];
+                            std::unordered_map<unsigned int, std::vector<std::pair<double, double> > >::iterator it = located.find(v[k]);
+                            if (it == located.end())
+                            {
+                                it = located.insert(std::make_pair(v[k], std::vector<std::pair<double, double> >())).first;
+                                locate(curve, vertex_position(vertices[v[k]]), it->second);
+                            }
+                            found[k] = &it->second;
+                            on = !it->second.empty();
+                        }
+                        if (!on)
+                        {
+                            break;
+                        }
+                        size_t best[3] = { 0, 0, 0 };
+                        double best_perimeter = 1e30;
+                        for (size_t a = 0; a < found[0]->size(); a++)
+                        {
+                            for (size_t b = 0; b < found[1]->size(); b++)
+                            {
+                                for (size_t d = 0; d < found[2]->size(); d++)
+                                {
+                                    const std::pair<double, double> &pa = (*found[0])[a], &pb = (*found[1])[b], &pc = (*found[2])[d];
+                                    double perimeter = fabs(pa.first - pb.first) + fabs(pa.second - pb.second) +
+                                                       fabs(pb.first - pc.first) + fabs(pb.second - pc.second) +
+                                                       fabs(pc.first - pa.first) + fabs(pc.second - pa.second);
+                                    if (perimeter < best_perimeter)
+                                    {
+                                        best_perimeter = perimeter;
+                                        best[0] = a;
+                                        best[1] = b;
+                                        best[2] = d;
+                                    }
+                                }
+                            }
+                        }
+                        // and it lies along the curve, not across it (e.g. the cap of a cylinder
+                        // has its vertices on the rim)
+                        Vector normal = cross(vertex_position(vertices[v[1]]) - vertex_position(vertices[v[0]]), vertex_position(vertices[v[2]]) - vertex_position(vertices[v[0]]));
+                        double agreement = 0.0;
+                        int normals = 0;
+                        for (int k = 0; k < 3; k++)
+                        {
+                            Vector du, dv;
+                            point(curve, (*found[k])[best[k]].first, (*found[k])[best[k]].second, &du, &dv);
+                            Vector surface = cross(du, dv);
+                            if (surface.length() > 1e-6 && normal.length() > 1e-6)
+                            {
+                                agreement += fabs(dot(surface, normal)) / (surface.length() * normal.length());
+                                normals++;
+                            }
+                        }
+                        if (normals && agreement / normals < 0.3)
+                        {
+                            on = false;
+                            break;
+                        }
+                        for (int k = 0; k < 3; k++)
+                        {
+                            Sample sample;
+                            // q3map tessellates at fractions 1 / 2^n of a block, and rounds the
+                            // positions of the vertices (to 1/4 units?), which moves them off
+                            sample.u = snap((*found[k])[best[k]].first);
+                            sample.v = snap((*found[k])[best[k]].second);
+                            const DrawVertex1 &vertex = vertices[v[k]];
+                            sample.position = vertex_position(vertex);
+                            if ((point(curve, (*found[k])[best[k]].first, (*found[k])[best[k]].second) - sample.position).length() > EPS)
+                            {
+                                continue;
+                            }
+                            sample.value[0] = vertex.st[0];
+                            sample.value[1] = vertex.st[1];
+                            for (int b = 0; b < 4; b++)
+                            {
+                                sample.value[2 + b] = (vertex.rgba >> (8 * b)) & 0xff;
+                            }
+                            added.push_back(sample);
+                        }
+                    }
+                    if (!on || added.empty())
+                    {
+                        continue;
+                    }
+                    if (component.claimed)
+                    {
+                        // drawn by a coincident curve (a duplicate in the original)
+                        curve.skip = true;
+                        continue;
+                    }
+
+                    pieces.push_back(std::make_pair(candidates[ci], added));
+                }
+
+                // the compiler shifts the texture coordinates of each surface by whole textures;
+                // each piece is brought to the ones fitted so far by a vertex they share, so the
+                // pieces are added outwards from the first one. A curve with a piece that is not
+                // connected (or does not fit) is left as terrain: the shift would be a guess.
+                std::vector<bool> done(pieces.size(), false);
+                bool rejected = false, progress = true;
+                while (progress)
+                {
+                    progress = false;
+                    for (size_t pi = 0; pi < pieces.size(); pi++)
+                    {
+                        if (done[pi])
+                        {
+                            continue;
+                        }
+                        std::vector<Sample> added = pieces[pi].second;
+                        double shift[2] = { 0, 0 };
+                        bool shared = samples.empty();
+                        for (size_t i = 0; i < added.size() && !shared; i++)
+                        {
+                            for (size_t j = 0; j < samples.size(); j++)
+                            {
+                                // the same vertex (not the other side of the seam of a closed curve)
+                                if ((added[i].position - samples[j].position).length() < 0.01 && fabs(added[i].u - samples[j].u) + fabs(added[i].v - samples[j].v) < 0.1)
+                                {
+                                    shift[0] = floor(added[i].value[0] - samples[j].value[0] + 0.5);
+                                    shift[1] = floor(added[i].value[1] - samples[j].value[1] + 0.5);
+                                    shared = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!shared)
+                        {
+                            continue;
+                        }
+                        for (size_t i = 0; i < added.size(); i++)
+                        {
+                            added[i].value[0] -= shift[0];
+                            added[i].value[1] -= shift[1];
+                        }
+                        done[pi] = true;
+                        progress = true;
+
+                        std::vector<Sample> combined(samples);
+                        combined.insert(combined.end(), added.begin(), added.end());
+                        std::vector<double> values;
+                        solve(curve, combined, values);
+                        if (!fits(curve, combined, values, false))
+                        {
+                            rejected = true;
+                            continue;
+                        }
+                        samples.swap(combined);
+                        accepted.push_back(pieces[pi].first);
+                    }
+                }
+                rejected = rejected || std::find(done.begin(), done.end(), false) != done.end();
+
+                if (!accepted.empty())
+                {
+                    solve(curve, samples, curve.values);
+                    if (rejected || !fits(curve, samples, curve.values, true))
+                    {
+                        curve.skip = true;
+                        skipped++;
+                        continue;
+                    }
+                    curve.soup = components[accepted[0]].soup;
+                    curve.skip = false;
+                    for (size_t i = 0; i < accepted.size(); i++)
+                    {
+                        components[accepted[i]].claimed = true;
+                        claimed.insert(components[accepted[i]].triangles.begin(), components[accepted[i]].triangles.end());
+                    }
+                    soup_curves[curve.soup].push_back(c);
+                    fitted++;
+                }
+                else if (curve.skip || near)
+                {
+                    curve.skip = true;
+                    skipped++;
+                }
+                else if (curve.material_id < bsp->size(MATERIALS) && (bsp->array<Material>(MATERIALS)[curve.material_id].flags[0] & SURF_NODRAW))
+                {
+                    // a tool material (caulk, clip): it only collides
+                    project(curve);
+                    undrawn++;
+                }
+                else
+                {
+                    // a drawn material without triangles: the compiler culled it (outside the
+                    // world); writing it would draw it
+                    curve.skip = true;
+                    skipped++;
+                }
+            }
+        }
+
+        // a curve with a tool material: texture coordinates projected on its main plane
+        static void project(Curve &curve)
+        {
+            Vector normal(0, 0, 0);
+            for (unsigned int y = 0; y + 1 < curve.height; y++)
+            {
+                for (unsigned int x = 0; x + 1 < curve.width; x++)
+                {
+                    normal = normal + cross(curve.control[y * curve.width + x + 1] - curve.control[y * curve.width + x], curve.control[(y + 1) * curve.width + x] - curve.control[y * curve.width + x]);
+                }
+            }
+            int axis = (fabs(normal.x) >= fabs(normal.y) && fabs(normal.x) >= fabs(normal.z)) ? 0 : (fabs(normal.y) >= fabs(normal.z) ? 1 : 2);
+            curve.values.assign(curve.control.size() * CHANNELS, 255.0);
+            for (size_t k = 0; k < curve.control.size(); k++)
+            {
+                const Position &p = curve.control[k];
+                curve.values[k * CHANNELS + 0] = (axis == 0 ? p.y : p.x) / 128.0;
+                curve.values[k * CHANNELS + 1] = -(axis == 2 ? p.y : p.z) / 128.0;
+            }
+        }
+
+        // patchDef5: the map stores the transposed grid (rows of the stored columns)
+        void write(FILE *output, BSP_Handle *bsp, const Curve &curve, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin) const
+        {
+            std::string name = map_texture_name(material_name(bsp, curve.material_id), settings, settings.caulk_triangles);
+            fprintf(output, " {\n  patchDef5\n  {\n   %s\n   ( %u %u 0 0 0 %u 8 )\n(\n", name.c_str(), curve.width, curve.height, lightmap_sample_size);
+            for (unsigned int r = 0; r < curve.width; r++)
+            {
+                fprintf(output, "(");
+                for (unsigned int c = 0; c < curve.height; c++)
+                {
+                    unsigned int k = c * curve.width + r;
+                    DrawVertex1 vertex;
+                    memset(&vertex, 0, sizeof(vertex));
+                    vertex.position[0] = curve.control[k].x;
+                    vertex.position[1] = curve.control[k].y;
+                    vertex.position[2] = curve.control[k].z;
+                    vertex.st[0] = curve.values[k * CHANNELS + 0];
+                    vertex.st[1] = curve.values[k * CHANNELS + 1];
+                    vertex.rgba = 0;
+                    for (int b = 0; b < 4; b++)
+                    {
+                        double value = floor(curve.values[k * CHANNELS + 2 + b] + 0.5);
+                        vertex.rgba |= (unsigned int) std::max(0.0, std::min(255.0, value)) << (8 * b);
+                    }
+                    write_vertex(output, vertex, settings, false, origin);
+                }
+                fprintf(output, " )\n");
+            }
+            fprintf(output, ")\n  }\n }\n");
+        }
+    };
+
+    const double CurveSet::EPS = 0.05;
+    const double CurveSet::TJUNCTION = 1.0;
+    const double CurveSet::TOLERANCE_ST = 0.001;
+    const double CurveSet::TOLERANCE_COLOUR = 2.0;
+
+    ////////////////////////////////////////////////////////////////
     // Brush face texture alignment (CoD1)
     ////////////////////////////////////////////////////////////////
     //
@@ -2658,7 +3498,7 @@ namespace
     }
 
     template <typename DrawVertex>
-    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const Position &origin, const std::vector<int> &soup_groups, int group, unsigned int &written, unsigned int &skipped)
+    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const CurveSet *curve_set, const Position &origin, const std::vector<int> &soup_groups, int group, unsigned int &written, unsigned int &skipped)
     {
         const DrawVertex *vertices = bsp->array<DrawVertex>(DRAWVERTICES);
         const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
@@ -2690,6 +3530,12 @@ namespace
                 if (t >= triangle_count)
                 {
                     break;
+                }
+
+                // drawn by a curve
+                if (curve_set && curve_set->claimed.count(t))
+                {
+                    continue;
                 }
 
                 IndexedTriangle triangle;
@@ -2729,6 +3575,18 @@ namespace
                 }
 
                 triangles.push_back(triangle);
+            }
+
+            if (curve_set)
+            {
+                std::unordered_map<unsigned int, std::vector<unsigned int> >::const_iterator it = curve_set->soup_curves.find(s);
+                if (it != curve_set->soup_curves.end())
+                {
+                    for (size_t c = 0; c < it->second.size(); c++)
+                    {
+                        curve_set->write(output, bsp, curve_set->curves[it->second[c]], lightmap_sample_size, settings, origin);
+                    }
+                }
             }
 
             TJunctionRemover<DrawVertex>(vertices, triangles).run();
@@ -3791,6 +4649,13 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         collision.build(bsp);
     }
 
+    // curves (CoD1), fitted from their draw triangles
+    CurveSet curves;
+    if (settings.map_version == 1 && bsp->cod_version == 1 && settings.map_triangles)
+    {
+        curves.build(bsp);
+    }
+
     // cullgroups (CoD1): their soups are written in func_cullgroup entities, not in the world
     std::vector<int> soup_groups;
     unsigned int cullgroup_count = 0;
@@ -3993,11 +4858,23 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         {
             if (bsp->cod_version == 1)
             {
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, origin, soup_groups, -1, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, origin, soup_groups, -1, triangles_written, triangles_skipped);
+
+                // the curves which are not drawn (tool materials) collide in the world
+                if (m == 0)
+                {
+                    for (size_t c = 0; c < curves.curves.size(); c++)
+                    {
+                        if (curves.curves[c].soup < 0 && !curves.curves[c].skip)
+                        {
+                            curves.write(output, bsp, curves.curves[c], 0, settings, origin);
+                        }
+                    }
+                }
             }
             else if (bsp->cod_version == 2)
             {
-                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, origin, soup_groups, -1, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, NULL, origin, soup_groups, -1, triangles_written, triangles_skipped);
             }
         }
 
@@ -4023,7 +4900,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                     fclose(group_files[g]);
                     group_files[g] = NULL;
                 }
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, origin, soup_groups, (int) g, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, origin, soup_groups, (int) g, triangles_written, triangles_skipped);
                 fprintf(output, "}\n");
             }
         }
@@ -4044,6 +4921,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     if (!texture_sizes.empty())
     {
         printf("    %u brush faces with recovered texture alignment, %u without (not drawn, or image not found)\n", faces_aligned, faces_unaligned);
+    }
+    if (!curves.curves.empty())
+    {
+        printf("    %u curves written (%u fitted from their triangles, %u not drawn), %u left as terrain\n", curves.fitted + curves.undrawn, curves.fitted, curves.undrawn, curves.skipped);
     }
     printf("    %u triangles written, %u skipped (part of a brush face)\n", triangles_written, triangles_skipped);
 }
