@@ -151,11 +151,48 @@ def append(path, *fields):
 
 # ---- worker processes: each has its own compiler game folder (custom_test/jobs/<n>) ----
 
-def worker_init(indexes):
+def job_markers(index=None):
+    """texts in the command lines of a job's tools: wine's (the DOS game path) and the
+    decompiler's (the job folder); all jobs' with no index"""
+    if index is None:
+        return ['K:\\jobs\\', os.path.join(single.WORK, 'jobs') + os.sep]
+    return ['K:\\jobs\\%d\\' % index, os.path.join(single.WORK, 'jobs', str(index)) + os.sep]
+
+
+def stop_tools(index=None):
+    """kills the q3map / flare / decompiler processes of one job (or all); twice, for a tool
+    that was being started during the first pass"""
+    for attempt in range(2):
+        for marker in job_markers(index):
+            single.kill_processes(marker)
+        if attempt == 0:
+            time.sleep(1)
+
+
+def watch_main(main_pid, index):
+    """in a worker: when the main process is gone (interrupted, closed, killed), stops this
+    job's tools and the worker, instead of finishing the map for nobody"""
+    import threading
+    def watch():
+        while True:
+            time.sleep(2)
+            try:
+                os.kill(main_pid, 0)
+            except ProcessLookupError:
+                stop_tools(index)
+                os._exit(1)
+            except OSError:
+                pass
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def worker_init(indexes, main_pid):
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is handled by the main process
     sys.stdout = open(os.devnull, 'w')  # the step messages of parallel maps would interleave
-    single.use_job_folder(indexes.get())
+    index = indexes.get()
+    single.use_job_folder(index)
+    watch_main(main_pid, index)
 
 
 def worker_test(f, pk3, name, options, keep, failed_dir):
@@ -246,11 +283,12 @@ def main():
     counts = {'passed': 0, 'failed': 0, 'skipped': 0}
     started = time.time()
     running = {}  # future -> (file, map, start time, scratch folder)
-    manager = multiprocessing.Manager()
-    indexes = manager.Queue()
+    # job numbers for the workers; a plain queue, handed over when each worker starts (a Manager
+    # would be one more process, left running when the main process is killed)
+    indexes = multiprocessing.get_context().Queue()
     for i in range(args.jobs):
         indexes.put(i)
-    pool = concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs, initializer=worker_init, initargs=(indexes,))
+    pool = concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs, initializer=worker_init, initargs=(indexes, os.getpid()))
 
     def write_progress():
         with open(progress, 'w') as out:
@@ -277,6 +315,13 @@ def main():
             counts[status] += 1
         if finished:
             write_progress()
+
+    # closing the terminal or a kill stops the run like Ctrl+C: workers and their tools too
+    import signal
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, stop)
 
     submitted = 0
     try:
@@ -316,10 +361,12 @@ def main():
         raise
     except KeyboardInterrupt:
         print('\ninterrupted: stopping the jobs; run again to continue (unfinished maps are tested again)', flush=True)
+        # the worker list first: shutdown() forgets it
+        workers = list((getattr(pool, '_processes', None) or {}).values())
         pool.shutdown(wait=False, cancel_futures=True)
-        for process in list(getattr(pool, '_processes', {}).values()):
+        for process in workers:
             process.kill()
-        single.kill_processes('K:\\jobs\\')  # their q3map / flare
+        stop_tools()  # their q3map / flare / decompiler
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
         write_progress()
