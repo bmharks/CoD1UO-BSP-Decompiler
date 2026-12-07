@@ -308,6 +308,81 @@ Limitations
   others stay terrain patches, drawn the same but without the curve's LOD.
 - Visual-only brushes (not colliding, e.g. 5257 stair risers in training) are
   not in the brush lump at all; they come back as terrain patches.
+- Custom maps (tested with the local scripts test_custom_map.py and
+  test_custom_maps_batch.py, not in the repository): of 3546 CoD1/UO MP
+  maps, 2127 recompiled and 1419 failed in the first run. See "Recompiling
+  custom maps" below.
+- Maps with a dot in the name (map_v1.1.bsp) are written as the name up to
+  the first dot (map_v1.map). q3map also reads the part after a dot as an
+  extension: compile under a name without dots.
+
+
+Recompiling custom maps
+-----------------------
+
+q3map merges coplanar same-shader terrain into polygons. It always does
+this; no switch turns it off, -noopt included. The original compile's thin
+fans and T-junction points make polygons it cannot triangulate. That shows
+up in three ways, all the same bug:
+- "triangulation failed!", with the problem polygon's points.
+- A crash: an integer division by zero at 004254CC. q3map drops the bad
+  points of a polygon until none are left. Its buffered output, the points
+  included, is lost.
+- A hang while "Loading map file". q3map is in the triangulation; the
+  output just isn't flushed.
+
+What fixes most of them is moving the terrain vertices at the problem
+polygon about 0.5 units along the surface normal:
+- in every patch that has them, so the terrain stays closed;
+- by a different amount each (0.3 to 0.7), so the moved vertices aren't
+  coplanar again;
+- up to 3 times for a vertex.
+When q3map doesn't say where (crash, hang, or no points), the script moves
+the middle vertex of every terrain triangle thinner than 0.3 units, then 1,
+then 2 units.
+
+Converting the terrain to flat curves (patchDef5) does not help: q3map
+merges those too. The repair is done by the test script after a failure,
+not by the decompiler.
+
+The test script also:
+- accepts a failed vis when the original BSP has no vis data either (lump 28
+  empty or one cluster: released leaking or not vised), since the map then
+  behaves the same in game;
+- compiles maps with dots in the name under a dot-free name;
+- extracts archives that store a folder as a file ("maps" next to
+  "maps/mp/x.bsp").
+
+On a sample of 60 failed maps (40 "triangulation failed", 20 crashes), 34
+now recompile: 7 of them without vis, like their originals, and all 34 with
+lifted vertices.
+
+Still failing, not addressed (counts from the first full run):
+- Some triangulation failures still fail after the repairs (26 of the 60
+  sampled). Most still give a problem polygon on terrain; the vertices
+  there were already lifted, or no terrain vertex is within 8 units.
+- "code bug: triangulation failed!" (131 in the first run, part of the
+  triangulation total) comes from a later phase ("triangulating all
+  windings"). Its points are often not on terrain (brush faces), so
+  lifting does not reach them.
+- Timeouts (124 at 10 minutes): 77 hung while loading, which is the
+  triangulation hang. A timeout now triggers one whole-map lift. Of 3 tested
+  by hand, 1 then compiled in 12 s, 1 crashed instead (the next passes
+  handle that) and 1 (mp_eagles_nest) still ran past 20 minutes.
+- "Leaf with too many portals" (188) and "Leaf with too many faces" (22) in
+  vis, when the original had vis (about 70). Not investigated.
+- "Degenerate triangle given to DeriveTextureVectors" (46). The "ref pos"
+  it prints is not on any geometry (the nearest is 30 units away), so it
+  gives no location to repair.
+- MAX_WINDINGS_PER_CELL (23): with cell portals off the map is one cell.
+  It probably needs map_portals = 1 (see "Fixing the remaining portal
+  failures").
+- MAX_MAP_PATCHCOLLIDES (13) and MAX_MAP_DRAW_INDEXES (7): limits of the
+  decompiled terrain, which has more, smaller patches than the original.
+- "Lightmap allocation failed" (9): fails at sample size 32 too.
+- Singletons: shader types world/sg, world/nonsolid and world/bswat missing
+  from the UO tools; an entity key with a newline (River_2_sd); ParseEntity
+  EOF (tenchu); a page fault in q3map and one in vis.
 - The Windows Code::Blocks project was not rebuilt. src/settings.cpp now
   includes <lua/lua.h>, or <lua.h> when that is missing; check the Lua include
   path. A Makefile for Linux builds to bin/bsp_decompiler.

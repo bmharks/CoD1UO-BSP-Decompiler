@@ -17,3 +17,6 @@ bin/error.log
 test_custom_map.py
 custom_test/
 maps/
+
+#maps.old
+maps.old/

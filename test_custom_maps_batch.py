@@ -81,7 +81,7 @@ def bad_file(z):
             with z.open(info) as f:
                 while f.read(1 << 20):
                     pass
-        except (zipfile.BadZipFile, OSError, EOFError, NotImplementedError, RuntimeError, ValueError):
+        except Exception:  # CRC error, damaged compressed data (zlib.error), unsupported method, ...
             return info.filename
     return None
 
@@ -108,7 +108,7 @@ def classify(path, scratch):
                 if len(inner) == 1:
                     bad = bad_file(z)
                     if bad:
-                        return 'skip', 'corrupted archive (CRC error in %s)' % bad, None
+                        return 'skip', 'corrupted archive (cannot read %s: CRC error or damaged data)' % bad, None
                     folder = tempfile.mkdtemp(dir=scratch)
                     target = os.path.join(folder, os.path.basename(inner[0]))
                     with z.open(inner[0]) as src, open(target, 'wb') as dst:
@@ -128,10 +128,10 @@ def classify(path, scratch):
                 return 'skip', 'not a CoD1/UO BSP (%s)' % ('version %d' % version if version is not None else 'no IBSP header'), None
             bad = bad_file(z)
             if bad:
-                return 'skip', 'corrupted archive (CRC error in %s)' % bad, None
+                return 'skip', 'corrupted archive (cannot read %s: CRC error or damaged data)' % bad, None
             return 'test', path, os.path.splitext(os.path.basename(bsps[0]))[0]
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, EOFError, NotImplementedError, RuntimeError, ValueError) as e:
-        return 'skip', 'corrupted archive (%s)' % (str(e).strip() or type(e).__name__), None
+    except Exception as e:  # any archive that cannot be read is corrupted
+        return 'skip', 'corrupted archive (%s: %s)' % (type(e).__name__, str(e).strip()), None
 
 
 def clean(text):
@@ -235,6 +235,10 @@ def main():
     todo = [f for f in files if f not in done]
     print('%d files, %d already done, %d to check; %d jobs, lighting %s' % (len(files), len(files) - len(todo), len(todo), args.jobs, 'on' if args.light else 'off'), flush=True)
 
+    # work folders left by an interrupted run (their maps were not logged and are tested again)
+    for stale in glob.glob(os.path.join(single.WORK, 'jobs', '*', 'work')) + glob.glob(os.path.join(single.WORK, 'jobs', '*', 'Call of Duty', 'uo', 'maps', 'test')):
+        shutil.rmtree(stale, ignore_errors=True)
+
     # checks that stop everything (tools, paks, wine) before starting the workers
     single.prepare_wine()
     options = single.default_options(no_light=not args.light, portals=args.portals, output=output, timeout=args.timeout * 60)
@@ -281,7 +285,10 @@ def main():
                 break
             path = os.path.join(args.folder, f)
             item_scratch = tempfile.mkdtemp(dir=scratch)
-            kind, what, name = classify(path, item_scratch)
+            try:
+                kind, what, name = classify(path, item_scratch)
+            except Exception as e:  # never stop the run over one file
+                kind, what, name = 'skip', 'could not check the archive (%s: %s)' % (type(e).__name__, e), None
             if kind == 'skip':
                 shutil.rmtree(item_scratch, ignore_errors=True)
                 append(skipped_log, f, what)
@@ -298,6 +305,15 @@ def main():
         while running:
             collect(True)
         pool.shutdown()
+    except Exception:
+        # a bug in this script: the maps already running still finish and are logged, so a
+        # second run does not test them again
+        traceback.print_exc()
+        print('\nerror: letting the %d running maps finish, then stopping' % len(running), flush=True)
+        while running:
+            collect(True)
+        pool.shutdown()
+        raise
     except KeyboardInterrupt:
         print('\ninterrupted: stopping the jobs; run again to continue (unfinished maps are tested again)', flush=True)
         pool.shutdown(wait=False, cancel_futures=True)
