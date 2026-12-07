@@ -438,65 +438,83 @@ namespace BSP
     template<>
     void Lump<Entity>::read(char *i, unsigned int isize)
     {
+        // Line by line: the compiler writes "{", "}" and one "key" "value" pair per line. A line
+        // with a broken pair (custom maps have e.g. angles" "0 1 0", the key's opening quote
+        // missing; the game accepts it) is repaired where possible and skipped otherwise, so it
+        // does not shift the pairs after it.
         std::vector<Entity> vector;
-        char *size = i + isize;
+        std::string text(i, isize);
+        size_t nul = text.find('\0');
+        if (nul != std::string::npos)
+        {
+            text.resize(nul);
+        }
 
         bool in_entity = false;
-        while (i < size)
+        Entity entity;
+        size_t position = 0;
+        while (position < text.size())
         {
-            bool in_string = false;
-            bool has_key = false;
-            Entity entity;
-            std::string key, value;
-            while (i < size && in_entity)
+            size_t end = text.find('\n', position);
+            if (end == std::string::npos)
             {
-                while (i < size && in_string)
-                {
-                    if (*i == '"')
-                    {
-                        i++;
-                        in_string = false;
-                        if (!has_key)
-                        {
-                            has_key = true;
-                        }
-                        else
-                        {
-                            entity.pairs[key] = value;
-                            has_key = false;
-                            key = value = "";
-                        }
-                        break;
-                    }
-                    else if (!has_key)
-                    {
-                        key.push_back(*i);
-                    }
-                    else if (has_key)
-                    {
-                        value.push_back(*i);
-                    }
-                    i++;
-                }
-
-                if (*i == '"')
-                {
-                    in_string = true;
-                }
-                else if (*i == '}')
-                {
-                    in_entity = false;
-                    vector.push_back(entity);
-                    break;
-                }
-                i++;
+                end = text.size();
             }
+            std::string line = text.substr(position, end - position);
+            position = end + 1;
 
-            if (*i == '{')
+            size_t first = line.find_first_not_of(" \t\r");
+            size_t last = line.find_last_not_of(" \t\r");
+            if (first == std::string::npos)
+            {
+                continue;
+            }
+            line = line.substr(first, last - first + 1);
+
+            if (line == "{")
             {
                 in_entity = true;
+                entity = Entity();
+                continue;
             }
-            i++;
+            if (line == "}")
+            {
+                if (in_entity)
+                {
+                    vector.push_back(entity);
+                }
+                in_entity = false;
+                continue;
+            }
+            if (!in_entity)
+            {
+                continue;
+            }
+
+            std::vector<size_t> quotes;
+            for (size_t q = 0; q < line.size(); q++)
+            {
+                if (line[q] == '"')
+                {
+                    quotes.push_back(q);
+                }
+            }
+            if (line[0] == '"' && quotes.size() >= 4)
+            {
+                // "key" "value" (a quote inside the value is kept: the value ends at the last one)
+                entity.pairs[line.substr(1, quotes[1] - 1)] = line.substr(quotes[2] + 1, quotes.back() - quotes[2] - 1);
+            }
+            else if (line[0] != '"' && quotes.size() == 3)
+            {
+                // key" "value": the key's opening quote is missing
+                std::string key = line.substr(0, quotes[0]);
+                size_t key_end = key.find_last_not_of(" \t");
+                key = (key_end == std::string::npos) ? "" : key.substr(0, key_end + 1);
+                if (!key.empty())
+                {
+                    entity.pairs[key] = line.substr(quotes[1] + 1, quotes[2] - quotes[1] - 1);
+                }
+            }
         }
 
         _size = vector.size();

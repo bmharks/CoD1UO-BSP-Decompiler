@@ -127,6 +127,21 @@ Several problems in the generated .map, each one fatal for q3map:
   triangle moved onto the same point give q3map a degenerate triangle
   (DeriveTextureVectors).
 
+- Brush faces that are almost zero wide (under 0.1 units, area / longest
+  edge) were written with 3 points that, rounded to 4 decimals, lie on a
+  line: q3map stops with "Degenerate triangle given to DeriveTextureVectors"
+  (Alpenrod_2_UO, La_Breche_ru, Les_Ouillers). Such a face is dropped when
+  the brush grows by at most 0.5 units without it (drop_sliver_faces in
+  settings.lua, brush_faces in src/map.cpp).
+
+- The entity lump of some custom maps has broken lines: a value with a
+  newline in it, or a key without its opening quote (`angles" "0 1 0"`).
+  The parser stopped at the first one and lost the entities after it
+  (River_2_sd lost 20, its bomb zone trigger among them). It now reads
+  line by line: a value ends at the last quote of its line, a key with a
+  missing opening quote is repaired, and other broken lines are skipped
+  (Lump<Entity>::read in BSP/src/bsp.cpp).
+
 - Brush models are stored relative to their entity's "origin" key. The compiler
   removes the origin brush. Brush points are now offset by the origin, and an
   8x8x8 common/origin brush is written back.
@@ -135,9 +150,33 @@ Several problems in the generated .map, each one fatal for q3map:
 How terrain patches are rebuilt
 -------------------------------
 
-The compiler stores terrain and curves as triangle soups, in no useful order:
+The colliding terrain of CoD1 maps is written from the patch collision lump
+(lump 24, with vertices in 25 and indices in 26). The compiler keeps each
+terrain patch there exactly as in the source map: its vertices row by row and
+both triangles of every quad (TerrainGridSet in src/map.cpp, setting
+terrain_from_collision = 1 in settings.lua):
+- The column count is the one for which every triangle lies within one quad;
+  the compiler drops degenerate triangles, so a quad may have fewer than two.
+  A quad split along its a-d diagonal gets the "turned" flag.
+- Texture coordinates and colours come from the nearest draw triangle of the
+  same material (within 1 unit), interpolated at the vertex. Vertices off
+  the drawn surface (parts the compiler did not draw) copy them from the
+  nearest grid vertex on it. Grids that are mostly not drawn are left to the
+  draw triangles.
+- The columns are mirrored when the draw triangles face the other way.
+- Each grid is written with the soup that draws most of it (lightmap sample
+  size, model, cullgroup); the colliding draw triangles it covers are not
+  written.
+In BeerRun the draw triangles gave 11895 patches (q3map: MAX_MAP_PATCHCOLLIDES);
+from the collision lump it is 173 grids, 554 patches in all, and the map
+recompiles (ASG_Last_man_standing too). Other maps: bastogne 157 -> 10
+patches, In_the_Trenches 142 -> 28, mp_bastogne_b3 4325 -> 3824. Texture coordinates match the original draw vertices (median
+difference 0, 35 of 18361 off, at texture seams). Collision patches that are
+single triangles, and the non-colliding terrain, have no grid there.
+
+The rest of the terrain is stored only as triangle soups, in no useful order:
 only 1-2 % of the triangles still follow the grid order of the source patch.
-The patches are therefore rebuilt from the mesh, per soup:
+Those patches are therefore rebuilt from the mesh, per soup:
 
 1. Quad grids (GridBuilder): starting at border triangles, a quad is two
    triangles sharing an edge. A grid grows by whole rows and columns while
@@ -355,6 +394,11 @@ Converting the terrain to flat curves (patchDef5) does not help: q3map
 merges those too. The repair is done by the test script after a failure,
 not by the decompiler.
 
+The decompiler fixes for custom maps (snap_terrain, drop_sliver_faces,
+terrain_from_collision in settings.lua) are on by default. When a map still
+fails, the test script decompiles it again with all of them off and
+compiles that; the result then says "ONLY WITHOUT THE DECOMPILER FIXES".
+
 The test script also:
 - accepts a failed vis when the original BSP has no vis data either (lump 28
   empty or one cluster: released leaking or not vised), since the map then
@@ -381,17 +425,24 @@ Still failing, not addressed (counts from the first full run):
   handle that) and 1 (mp_eagles_nest) still ran past 20 minutes.
 - "Leaf with too many portals" (188) and "Leaf with too many faces" (22) in
   vis, when the original had vis (about 70). Not investigated.
-- "Degenerate triangle given to DeriveTextureVectors" (46). The "ref pos"
-  it prints is not on any geometry (the nearest is 30 units away), so it
-  gives no location to repair.
+- "Degenerate triangle given to DeriveTextureVectors" (46). Fixed for the
+  near-zero-wide brush faces (drop_sliver_faces); the 3 maps tested get past
+  it. The "ref pos" q3map prints is not on any geometry, so other causes
+  would give no location to repair.
 - MAX_WINDINGS_PER_CELL (23): with cell portals off the map is one cell.
   It probably needs map_portals = 1 (see "Fixing the remaining portal
   failures").
 - MAX_MAP_PATCHCOLLIDES (13) and MAX_MAP_DRAW_INDEXES (7): limits of the
-  decompiled terrain, which has more, smaller patches than the original.
+  decompiled terrain, which had more, smaller patches than the original.
+  The terrain from the patch collision lump fixes BeerRun and
+  ASG_Last_man_standing. BHC-UOTraining still fails: its 595 curves are
+  not fitted and come back as about 9600 terrain patches. Each curve's draw
+  triangles are split into many small pieces, and only vertices on the
+  curve's edges lie within 0.05 units of it, so the pieces cannot be joined
+  (CurveSet in src/map.cpp). Not solved yet.
 - "Lightmap allocation failed" (9): fails at sample size 32 too.
 - Singletons: shader types world/sg, world/nonsolid and world/bswat missing
-  from the UO tools; an entity key with a newline (River_2_sd); ParseEntity
+  from the UO tools; an entity key with a newline (River_2_sd, now fixed); ParseEntity
   EOF (tenchu); a page fault in q3map and one in vis.
 - The Windows Code::Blocks project was not rebuilt. src/settings.cpp now
   includes <lua/lua.h>, or <lua.h> when that is missing; check the Lua include

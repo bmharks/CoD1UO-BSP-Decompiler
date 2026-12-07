@@ -24,6 +24,8 @@ namespace
     const double WINDING_SIZE = 262144.0; // half size of a base winding, larger than any map
     const double FACE_EPSILON = 0.25;     // tolerance used when matching triangles to brush faces (draw vertices are rounded)
     const double SNAP_EPSILON = 0.01;     // brush points closer than this to an integer are snapped
+    const double SLIVER_FACE = 0.1;       // brush faces thinner than this are dropped (drop_sliver_faces)...
+    const double SLIVER_FACE_GROWTH = 0.5; // ...if the brush grows by at most this without them
     const unsigned int MAX_PATCH_SIZE = 16;    // max. rows / columns of a decompiled terrain patch (the original maps use up to 15)
     const unsigned int MIN_GRID_QUADS = 4;     // smaller quad grids are written as strips (fewer patches overall)
     const unsigned int CONTENTS_NONCOLLIDING = 4; // patch contents flag: drawn, but no collision surface
@@ -224,10 +226,66 @@ namespace
         return dot(normal1, normal2) > 0.9999 && fabs(distance1 - distance2) < 0.1;
     }
 
+    // How far the brush grows beyond plane skip if that side is removed: the largest distance
+    // to it of the corners of the brush made by the other planes. A far box is added, so a brush
+    // left open (an axial side removed with nothing else bounding it there) grows by a lot.
+    double growth_without(const std::vector<BrushPlane> &planes, const std::vector<bool> &keep, size_t skip)
+    {
+        std::vector<Normal> normals;
+        std::vector<double> distances;
+        for (size_t k = 0; k < planes.size(); k++)
+        {
+            if (k != skip && keep[k])
+            {
+                normals.push_back(planes[k].normal);
+                distances.push_back(planes[k].distance);
+            }
+        }
+        for (int axis = 0; axis < 3; axis++)
+        {
+            for (int sign = -1; sign <= 1; sign += 2)
+            {
+                Normal normal(axis == 0 ? sign : 0, axis == 1 ? sign : 0, axis == 2 ? sign : 0);
+                normals.push_back(normal);
+                distances.push_back(1048576.0);
+            }
+        }
+
+        double growth = 0.0;
+        for (size_t a = 0; a < normals.size(); a++)
+            for (size_t b = a + 1; b < normals.size(); b++)
+                for (size_t c = b + 1; c < normals.size(); c++)
+                {
+                    Vector bc = cross(normals[b], normals[c]);
+                    double det = dot(normals[a], bc);
+                    if (fabs(det) < 1e-9)
+                    {
+                        continue;
+                    }
+                    Vector p = (bc * distances[a] + cross(normals[c], normals[a]) * distances[b] + cross(normals[a], normals[b]) * distances[c]) / det;
+                    bool inside = true;
+                    for (size_t k = 0; k < normals.size() && inside; k++)
+                    {
+                        if (dot(normals[k], p) - distances[k] > 0.01)
+                        {
+                            inside = false;
+                        }
+                    }
+                    if (inside)
+                    {
+                        growth = std::max(growth, dot(planes[skip].normal, p) - planes[skip].distance);
+                    }
+                }
+        return growth;
+    }
+
     // Computes the faces of a brush: a side is a face if its plane clipped by all other planes
     // leaves an area. The other sides are bevels added by the compiler (for collision) or
     // duplicates; they must not be written. Returns the number of removed sides.
-    unsigned int brush_faces(const std::vector<BrushPlane> &planes, std::vector<Position> &points, std::vector<unsigned int> &materials, std::vector<Winding> *windings = NULL)
+    // drop_slivers: also removes faces thinner than SLIVER_FACE whose removal grows the brush by
+    // at most SLIVER_FACE_GROWTH. Their three points, written with 4 decimals, can give q3map a
+    // face that is a line ("Degenerate triangle ... given to DeriveTextureVectors").
+    unsigned int brush_faces(const std::vector<BrushPlane> &planes, std::vector<Position> &points, std::vector<unsigned int> &materials, std::vector<Winding> *windings = NULL, bool drop_slivers = false)
     {
         // drop duplicate planes (the axial bounds may be repeated in the plane list)
         std::vector<bool> keep(planes.size(), true);
@@ -265,6 +323,21 @@ namespace
             {
                 dropped++;
                 continue;
+            }
+
+            if (drop_slivers)
+            {
+                double longest = 0.0;
+                for (size_t k = 0; k < winding.size(); k++)
+                {
+                    longest = std::max(longest, (winding[(k + 1) % winding.size()] - winding[k]).length());
+                }
+                if (longest > 0.0 && winding_area(winding) / longest < SLIVER_FACE && growth_without(planes, keep, i) <= SLIVER_FACE_GROWTH)
+                {
+                    keep[i] = false; // the faces after this one are computed without it, like q3map will
+                    dropped++;
+                    continue;
+                }
             }
 
             // q3map rejects two sides on the same plane ("duplicate plane"), compare the planes it will see
@@ -3649,8 +3722,484 @@ namespace
         fprintf(output, "   )\n  }\n }\n");
     }
 
+    ////////////////////////////////////////////////////////////////
+    // Terrain grids from the patch collision lump (CoD1)
+    ////////////////////////////////////////////////////////////////
+    //
+    // The compiler simplifies the drawn terrain (it drops vertices of flat areas, leaving fans), so
+    // the draw triangles only give many small patches. The collision surface of each terrain patch
+    // keeps the source grid exactly: its vertices row by row and both triangles of every quad. The
+    // colliding terrain is written from those grids; texture coordinates and colours are taken from
+    // the draw triangles at each vertex. The draw triangles the grids cover are not written.
+
+    class TerrainGridSet
+    {
+    public:
+        static const double CELL;
+        static const double MATCH; // max. distance of a grid vertex to the draw surface to take its attributes
+
+        struct Grid
+        {
+            unsigned int material_id;
+            std::vector<std::vector<DrawVertex1> > rows;
+            std::vector<std::vector<bool> > turned;
+        };
+
+        std::vector<Grid> grids;
+        std::unordered_map<unsigned int, std::vector<unsigned int> > soup_grids; // soup: the grids written with it
+        CollisionLookup surface; // the triangles of the grids, to find the draw triangles they cover
+        unsigned int rejected;   // collision patches which are not whole grids, or not drawn
+
+        TerrainGridSet() :
+            rejected(0)
+        {
+        }
+
+        void build(BSP_Handle *bsp)
+        {
+            if (!bsp->exists(PATCHCOLLISIONS) || !bsp->exists(PATCHCOLLISIONVERTICES) || !bsp->exists(PATCHCOLLISIONINDICES) ||
+                !bsp->exists(TRIANGLESOUPS) || !bsp->exists(DRAWVERTICES) || !bsp->exists(DRAWINDICES))
+            {
+                return;
+            }
+            index_draw_triangles(bsp);
+
+            const PatchCollision *patches = bsp->array<PatchCollision>(PATCHCOLLISIONS);
+            const PatchCollisionVertex *vertices = bsp->array<PatchCollisionVertex>(PATCHCOLLISIONVERTICES);
+            const PatchCollisionIndex *indices = bsp->array<PatchCollisionIndex>(PATCHCOLLISIONINDICES);
+            unsigned int vertex_count = bsp->size(PATCHCOLLISIONVERTICES);
+            unsigned int index_count = bsp->size(PATCHCOLLISIONINDICES);
+
+            for (unsigned int i = 0; i < bsp->size(PATCHCOLLISIONS); i++)
+            {
+                const PatchCollision &patch = patches[i];
+                if (patch.flags != 1)
+                {
+                    continue;
+                }
+                if (patch.vertex_offset + patch.width > vertex_count || patch.index_offset + patch.height > index_count || patch.height % 3)
+                {
+                    rejected++;
+                    continue;
+                }
+
+                std::vector<Position> points;
+                for (unsigned int v = 0; v < patch.width; v++)
+                {
+                    const float *position = vertices[patch.vertex_offset + v].position;
+                    points.push_back(Position(position[0], position[1], position[2]));
+                }
+                std::vector<unsigned int> list;
+                for (unsigned int j = 0; j < patch.height; j++)
+                {
+                    list.push_back(indices[patch.index_offset + j].vertex);
+                }
+
+                std::vector<std::vector<unsigned int> > rows;
+                std::vector<std::vector<bool> > turned;
+                if (!grid_layout(patch.width, list, rows, turned) || !add_grid(bsp, patch.material_id, points, rows, turned))
+                {
+                    rejected++;
+                }
+            }
+        }
+
+    private:
+        struct DrawTriangle
+        {
+            unsigned int soup;
+            unsigned int material_id;
+            unsigned int v[3];
+        };
+
+        std::vector<DrawTriangle> draw_triangles;
+        std::unordered_map<long long, std::vector<unsigned int> > cells;
+        const DrawVertex1 *draw_vertices;
+
+        static long long cell(double value)
+        {
+            return (long long) floor(value / CELL);
+        }
+
+        Position draw_position(unsigned int index) const
+        {
+            return vertex_position(draw_vertices[index]);
+        }
+
+        void index_draw_triangles(BSP_Handle *bsp)
+        {
+            draw_vertices = bsp->array<DrawVertex1>(DRAWVERTICES);
+            const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
+            const TriangleSoup *soups = bsp->array<TriangleSoup>(TRIANGLESOUPS);
+            unsigned int vertex_count = bsp->size(DRAWVERTICES), triangle_count = bsp->size(DRAWINDICES);
+
+            for (unsigned int s = 0; s < bsp->size(TRIANGLESOUPS); s++)
+            {
+                const TriangleSoup &soup = soups[s];
+                if ((soup.triangle_length % 3) || (soup.triangle_offset % 3))
+                {
+                    continue;
+                }
+                for (unsigned int i = 0; i < soup.triangle_length / 3; i++)
+                {
+                    unsigned int t = soup.triangle_offset / 3 + i;
+                    if (t >= triangle_count)
+                    {
+                        break;
+                    }
+                    DrawTriangle triangle;
+                    triangle.soup = s;
+                    triangle.material_id = soup.material_id;
+                    bool valid = true;
+                    for (int v = 0; v < 3; v++)
+                    {
+                        triangle.v[v] = soup.vertex_offset + indices[t].vertex[v];
+                        valid = valid && triangle.v[v] < vertex_count;
+                    }
+                    if (!valid)
+                    {
+                        continue;
+                    }
+
+                    Position a = draw_position(triangle.v[0]), b = draw_position(triangle.v[1]), c = draw_position(triangle.v[2]);
+                    if (cross(b - a, c - a).length() < 0.001)
+                    {
+                        continue;
+                    }
+                    unsigned int id = draw_triangles.size();
+                    draw_triangles.push_back(triangle);
+                    for (long long x = cell(std::min(a.x, std::min(b.x, c.x)) - MATCH); x <= cell(std::max(a.x, std::max(b.x, c.x)) + MATCH); x++)
+                        for (long long y = cell(std::min(a.y, std::min(b.y, c.y)) - MATCH); y <= cell(std::max(a.y, std::max(b.y, c.y)) + MATCH); y++)
+                            for (long long z = cell(std::min(a.z, std::min(b.z, c.z)) - MATCH); z <= cell(std::max(a.z, std::max(b.z, c.z)) + MATCH); z++)
+                                cells[BrushLookup::key(x, y, z)].push_back(id);
+                }
+            }
+        }
+
+        // the rows of a collision patch: count vertices, row by row, and the triangles of the quads.
+        // The compiler drops degenerate triangles, so a quad may have fewer than two; the column
+        // count is the one for which every triangle lies within one quad (most whole quads first).
+        static bool grid_layout(unsigned int count, const std::vector<unsigned int> &list, std::vector<std::vector<unsigned int> > &rows, std::vector<std::vector<bool> > &turned)
+        {
+            if (list.empty() || list.size() % 3)
+            {
+                return false;
+            }
+            unsigned int best_columns = 0, best_whole = 0;
+            std::vector<bool> best_diagonal;
+            for (unsigned int columns = 2; columns <= count / 2; columns++)
+            {
+                if (count % columns)
+                {
+                    continue;
+                }
+                unsigned int height = count / columns;
+                // triangles per quad, and the quads split along their a-d diagonal
+                std::vector<unsigned int> seen((height - 1) * (columns - 1), 0);
+                std::vector<bool> diagonal((height - 1) * (columns - 1), false);
+                bool valid = true;
+                for (size_t t = 0; t + 2 < list.size() && valid; t += 3)
+                {
+                    unsigned int r[3], c[3];
+                    for (int v = 0; v < 3; v++)
+                    {
+                        valid = valid && list[t + v] < count;
+                        r[v] = list[t + v] / columns;
+                        c[v] = list[t + v] % columns;
+                    }
+                    if (!valid)
+                    {
+                        break;
+                    }
+                    unsigned int r0 = std::min(r[0], std::min(r[1], r[2])), c0 = std::min(c[0], std::min(c[1], c[2]));
+                    unsigned int r1 = std::max(r[0], std::max(r[1], r[2])), c1 = std::max(c[0], std::max(c[1], c[2]));
+                    if (r1 != r0 + 1 || c1 != c0 + 1)
+                    {
+                        valid = false;
+                        break;
+                    }
+                    unsigned int quad = r0 * (columns - 1) + c0;
+                    seen[quad]++;
+                    bool has_a = false, has_d = false;
+                    for (int v = 0; v < 3; v++)
+                    {
+                        has_a = has_a || (r[v] == r0 && c[v] == c0);
+                        has_d = has_d || (r[v] == r1 && c[v] == c1);
+                    }
+                    if (has_a && has_d)
+                    {
+                        diagonal[quad] = true;
+                    }
+                }
+                unsigned int whole = 0;
+                for (size_t q = 0; q < seen.size() && valid; q++)
+                {
+                    valid = seen[q] <= 2;
+                    whole += seen[q] == 2;
+                }
+                if (valid && whole > best_whole)
+                {
+                    best_columns = columns;
+                    best_whole = whole;
+                    best_diagonal = diagonal;
+                }
+            }
+            if (!best_columns)
+            {
+                return false;
+            }
+
+            unsigned int columns = best_columns, height = count / columns;
+            rows.assign(height, std::vector<unsigned int>(columns));
+            turned.assign(height - 1, std::vector<bool>(columns - 1));
+            for (unsigned int i = 0; i < height; i++)
+            {
+                for (unsigned int j = 0; j < columns; j++)
+                {
+                    rows[i][j] = i * columns + j;
+                    if (i + 1 < height && j + 1 < columns)
+                    {
+                        turned[i][j] = best_diagonal[i * (columns - 1) + j];
+                    }
+                }
+            }
+            return true;
+        }
+
+        // the nearest draw triangle of the material within MATCH, or -1
+        int nearest_triangle(BSP_Handle *bsp, const Position &point, unsigned int material_id, double &distance) const
+        {
+            int best = -1;
+            double best_squared = MATCH * MATCH;
+            std::unordered_map<long long, std::vector<unsigned int> >::const_iterator it = cells.find(BrushLookup::key(cell(point.x), cell(point.y), cell(point.z)));
+            if (it == cells.end())
+            {
+                return -1;
+            }
+            for (size_t i = 0; i < it->second.size(); i++)
+            {
+                const DrawTriangle &triangle = draw_triangles[it->second[i]];
+                if (triangle.material_id != material_id && strcmp(material_name(bsp, triangle.material_id), material_name(bsp, material_id)))
+                {
+                    continue;
+                }
+                CollisionLookup::Triangle candidate;
+                for (int v = 0; v < 3; v++)
+                {
+                    candidate.p[v] = draw_position(triangle.v[v]);
+                }
+                double squared = CollisionLookup::distance_squared(point, candidate);
+                if (squared <= best_squared)
+                {
+                    best_squared = squared;
+                    best = it->second[i];
+                }
+            }
+            distance = sqrt(best_squared);
+            return best;
+        }
+
+        // texture coordinates and colour of a point on a draw triangle (barycentric, clamped)
+        DrawVertex1 interpolate(const DrawTriangle &triangle, const Position &point) const
+        {
+            const DrawVertex1 &a = draw_vertices[triangle.v[0]], &b = draw_vertices[triangle.v[1]], &c = draw_vertices[triangle.v[2]];
+            Position pa = vertex_position(a), pb = vertex_position(b), pc = vertex_position(c);
+            Vector normal = cross(pb - pa, pc - pa);
+            double area = dot(normal, normal);
+            double w[3] = { 1.0 / 3, 1.0 / 3, 1.0 / 3 };
+            if (area > 0.0)
+            {
+                w[0] = dot(cross(pc - pb, point - pb), normal) / area;
+                w[1] = dot(cross(pa - pc, point - pc), normal) / area;
+                w[2] = dot(cross(pb - pa, point - pa), normal) / area;
+                double sum = 0.0;
+                for (int k = 0; k < 3; k++)
+                {
+                    w[k] = std::max(0.0, w[k]);
+                    sum += w[k];
+                }
+                for (int k = 0; k < 3; k++)
+                {
+                    w[k] = sum > 0.0 ? w[k] / sum : 1.0 / 3;
+                }
+            }
+
+            DrawVertex1 vertex = a;
+            vertex.position[0] = (float) point.x;
+            vertex.position[1] = (float) point.y;
+            vertex.position[2] = (float) point.z;
+            for (int k = 0; k < 2; k++)
+            {
+                vertex.st[k] = (float) (w[0] * a.st[k] + w[1] * b.st[k] + w[2] * c.st[k]);
+                vertex.lightmap[k] = (float) (w[0] * a.lightmap[k] + w[1] * b.lightmap[k] + w[2] * c.lightmap[k]);
+            }
+            unsigned int rgba = 0;
+            for (int k = 0; k < 4; k++)
+            {
+                double channel = w[0] * ((a.rgba >> (8 * k)) & 0xff) + w[1] * ((b.rgba >> (8 * k)) & 0xff) + w[2] * ((c.rgba >> (8 * k)) & 0xff);
+                rgba |= (unsigned int) std::min(255.0, std::max(0.0, floor(channel + 0.5))) << (8 * k);
+            }
+            vertex.rgba = rgba;
+            return vertex;
+        }
+
+        bool add_grid(BSP_Handle *bsp, unsigned int material_id, const std::vector<Position> &points, std::vector<std::vector<unsigned int> > &rows, std::vector<std::vector<bool> > &turned)
+        {
+            unsigned int height = rows.size(), width = rows[0].size();
+            if (height > MAX_PATCH_SIZE || width > MAX_PATCH_SIZE)
+            {
+                return false;
+            }
+
+            // attributes from the draw surface; vertices off it (parts the compiler did not draw)
+            // copy them from the nearest vertex on it
+            Grid grid;
+            grid.material_id = material_id;
+            grid.rows.assign(height, std::vector<DrawVertex1>(width));
+            std::vector<std::vector<int> > source(height, std::vector<int>(width, -1));
+            std::map<unsigned int, unsigned int> soup_votes;
+            unsigned int matched = 0;
+            for (unsigned int i = 0; i < height; i++)
+            {
+                for (unsigned int j = 0; j < width; j++)
+                {
+                    double distance;
+                    const Position &point = points[rows[i][j]];
+                    int t = nearest_triangle(bsp, point, material_id, distance);
+                    if (t >= 0)
+                    {
+                        grid.rows[i][j] = interpolate(draw_triangles[t], point);
+                        source[i][j] = t;
+                        soup_votes[draw_triangles[t].soup]++;
+                        matched++;
+                    }
+                }
+            }
+            if (matched * 2 < width * height) // mostly not drawn: left to the draw triangles
+            {
+                return false;
+            }
+            for (unsigned int i = 0; i < height; i++)
+            {
+                for (unsigned int j = 0; j < width; j++)
+                {
+                    if (source[i][j] >= 0)
+                    {
+                        continue;
+                    }
+                    unsigned int best = 0xffffffff, bi = 0, bj = 0;
+                    for (unsigned int y = 0; y < height; y++)
+                    {
+                        for (unsigned int x = 0; x < width; x++)
+                        {
+                            unsigned int d = (y > i ? y - i : i - y) + (x > j ? x - j : j - x);
+                            if (source[y][x] >= 0 && d < best)
+                            {
+                                best = d;
+                                bi = y;
+                                bj = x;
+                            }
+                        }
+                    }
+                    const Position &point = points[rows[i][j]];
+                    grid.rows[i][j] = grid.rows[bi][bj];
+                    grid.rows[i][j].position[0] = (float) point.x;
+                    grid.rows[i][j].position[1] = (float) point.y;
+                    grid.rows[i][j].position[2] = (float) point.z;
+                }
+            }
+
+            // the map writes quad (i, j) as (a, b, c) + (c, b, d); keep the side the draw
+            // triangles face, mirroring the columns otherwise
+            double facing = 0.0;
+            for (unsigned int i = 0; i + 1 < height; i++)
+            {
+                for (unsigned int j = 0; j + 1 < width; j++)
+                {
+                    if (source[i][j] < 0)
+                    {
+                        continue;
+                    }
+                    const DrawTriangle &triangle = draw_triangles[source[i][j]];
+                    Vector drawn = cross(draw_position(triangle.v[1]) - draw_position(triangle.v[0]), draw_position(triangle.v[2]) - draw_position(triangle.v[0]));
+                    const Position &a = points[rows[i][j]], &b = points[rows[i][j + 1]], &c = points[rows[i + 1][j]], &d = points[rows[i + 1][j + 1]];
+                    Vector written = cross(b - a, c - a) + cross(b - c, d - c);
+                    double length = written.length() * drawn.length();
+                    if (length > 0.0)
+                    {
+                        facing += dot(written, drawn) / length;
+                    }
+                }
+            }
+            if (facing < 0.0)
+            {
+                for (unsigned int i = 0; i < height; i++)
+                {
+                    std::reverse(grid.rows[i].begin(), grid.rows[i].end());
+                    std::reverse(rows[i].begin(), rows[i].end());
+                }
+                for (unsigned int i = 0; i + 1 < height; i++)
+                {
+                    std::reverse(turned[i].begin(), turned[i].end());
+                    for (unsigned int j = 0; j + 1 < width; j++)
+                    {
+                        turned[i][j] = !turned[i][j]; // the a-d diagonal becomes the b-c one
+                    }
+                }
+            }
+            grid.turned = turned;
+
+            unsigned int soup = 0, votes = 0;
+            for (std::map<unsigned int, unsigned int>::const_iterator it = soup_votes.begin(); it != soup_votes.end(); ++it)
+            {
+                if (it->second > votes)
+                {
+                    soup = it->first;
+                    votes = it->second;
+                }
+            }
+            soup_grids[soup].push_back(grids.size());
+            grids.push_back(grid);
+
+            for (unsigned int i = 0; i + 1 < height; i++)
+            {
+                for (unsigned int j = 0; j + 1 < width; j++)
+                {
+                    const Position &a = points[rows[i][j]], &b = points[rows[i][j + 1]], &c = points[rows[i + 1][j]], &d = points[rows[i + 1][j + 1]];
+                    surface.add(a, b, d, material_id);
+                    surface.add(a, d, c, material_id);
+                    surface.add(a, b, c, material_id);
+                    surface.add(c, b, d, material_id);
+                }
+            }
+            return true;
+        }
+    };
+
+    const double TerrainGridSet::CELL = 64.0;
+    const double TerrainGridSet::MATCH = 1.0;
+
+    void write_terrain_grid(FILE *output, BSP_Handle *bsp, const TerrainGridSet::Grid &grid, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin)
+    {
+        std::string name = map_texture_name(material_name(bsp, grid.material_id), settings, settings.caulk_triangles);
+        unsigned int height = grid.rows.size(), width = grid.rows[0].size();
+
+        fprintf(output, " {\n  patchTerrainDef3\n  {\n   %s\n   ( %u %u %u 0 0 %u 8 )\n(\n", name.c_str(), height, width, contents, lightmap_sample_size);
+        for (unsigned int i = 0; i < height; i++)
+        {
+            fprintf(output, "(");
+            for (unsigned int j = 0; j < width; j++)
+            {
+                bool turned = i + 1 < height && j + 1 < width && grid.turned[i][j];
+                write_vertex(output, grid.rows[i][j], settings, turned, origin);
+            }
+            fprintf(output, " )\n");
+        }
+        fprintf(output, ")\n  }\n }\n");
+    }
+
     template <typename DrawVertex>
-    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const CurveSet *curve_set, const Position &origin, const std::vector<int> &soup_groups, int group, unsigned int &written, unsigned int &skipped, unsigned int &snapped)
+    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const CurveSet *curve_set, const TerrainGridSet *grid_set, const Position &origin, const std::vector<int> &soup_groups, int group, unsigned int &written, unsigned int &skipped, unsigned int &snapped, unsigned int &covered)
     {
         const DrawVertex *vertices = bsp->array<DrawVertex>(DRAWVERTICES);
         const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
@@ -3741,12 +4290,25 @@ namespace
                 }
             }
 
+            if (grid_set)
+            {
+                std::unordered_map<unsigned int, std::vector<unsigned int> >::const_iterator it = grid_set->soup_grids.find(s);
+                if (it != grid_set->soup_grids.end())
+                {
+                    for (size_t g = 0; g < it->second.size(); g++)
+                    {
+                        const TerrainGridSet::Grid &grid = grid_set->grids[it->second[g]];
+                        write_terrain_grid(output, bsp, grid, material_contents(bsp, grid.material_id), lightmap_sample_size, settings, origin);
+                    }
+                }
+            }
+
             TJunctionRemover<DrawVertex>(vertices, triangles).run();
 
             if (settings.map_version == 1)
             {
                 MovedVertices moved;
-                if (settings.map_brushes)
+                if (settings.map_brushes && settings.snap_terrain)
                 {
                     snapped += snap_to_brush_corners(vertices, triangles, lookup, moved);
                 }
@@ -3763,6 +4325,11 @@ namespace
                         position[v] = vertex_position(vertices[triangles[i].v[v]]);
                     }
                     bool solid = !collision.available || collision.collides(position, soup.material_id, bsp);
+                    if (solid && grid_set && grid_set->surface.collides(position, soup.material_id, bsp))
+                    {
+                        covered++; // drawn by a grid
+                        continue;
+                    }
                     groups[solid ? 0 : 1].push_back(triangles[i]);
                 }
 
@@ -4906,7 +5473,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     }
 
     unsigned int brush_total = 0, brush_failed = 0, side_dropped = 0;
-    unsigned int triangles_written = 0, triangles_skipped = 0, triangles_snapped = 0;
+    unsigned int triangles_written = 0, triangles_skipped = 0, triangles_snapped = 0, triangles_covered = 0;
 
     Model *models = bsp->array<Model>(MODELS);
     unsigned int model_count = bsp->size(MODELS);
@@ -4934,6 +5501,15 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     if (settings.map_version == 1)
     {
         collision.build(bsp);
+    }
+
+    // terrain grids (CoD1), from the patch collision lump
+    TerrainGridSet grids;
+    const TerrainGridSet *grid_set = NULL;
+    if (settings.map_version == 1 && bsp->cod_version == 1 && settings.map_triangles && settings.terrain_from_collision)
+    {
+        grids.build(bsp);
+        grid_set = &grids;
     }
 
     // curves (CoD1), fitted from their draw triangles
@@ -5038,7 +5614,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                 std::vector<Position> side_points;
                 std::vector<unsigned int> side_materials;
                 std::vector<Winding> side_windings;
-                side_dropped += brush_faces(planes, side_points, side_materials, &side_windings);
+                side_dropped += brush_faces(planes, side_points, side_materials, &side_windings, settings.drop_sliver_faces);
 
                 // texture alignment, from the draw triangles of each face (before moving by the
                 // origin: q3map projects brush model textures in model space)
@@ -5145,7 +5721,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         {
             if (bsp->cod_version == 1)
             {
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, grid_set, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped, triangles_covered);
 
                 // the curves which are not drawn (tool materials) collide in the world
                 if (m == 0)
@@ -5161,7 +5737,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
             }
             else if (bsp->cod_version == 2)
             {
-                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, NULL, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped);
+                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, NULL, NULL, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped, triangles_covered);
             }
         }
 
@@ -5187,7 +5763,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                     fclose(group_files[g]);
                     group_files[g] = NULL;
                 }
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, origin, soup_groups, (int) g, triangles_written, triangles_skipped, triangles_snapped);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, grid_set, origin, soup_groups, (int) g, triangles_written, triangles_skipped, triangles_snapped, triangles_covered);
                 fprintf(output, "}\n");
             }
         }
@@ -5217,7 +5793,11 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     {
         printf("    %u curves written (%u fitted from their triangles, %u not drawn), %u left as terrain\n", curves.fitted + curves.undrawn, curves.fitted, curves.undrawn, curves.skipped);
     }
-    printf("    %u triangles written, %u skipped (part of a brush face)\n", triangles_written, triangles_skipped);
+    printf("    %u triangles written, %u skipped (part of a brush face)\n", triangles_written - triangles_covered, triangles_skipped);
+    if (grid_set)
+    {
+        printf("    %u terrain grids written from the patch collision lump (%u not whole grids or not drawn), %u draw triangles covered by them\n", (unsigned int) grids.grids.size(), grids.rejected, triangles_covered);
+    }
     if (triangles_snapped)
     {
         printf("    %u terrain vertices moved onto brush corners (up to %g units; the draw vertices are rounded)\n", triangles_snapped, CORNER_SNAP);

@@ -29,3 +29,12 @@ game_path = ""			-- folder with the game's .pk3 files (e.g. "C:/Program Files/Ca
 map_portals = 0			-- CoD1: 1 rebuilds the cell portal brushes (common/portal), so the recompiled
 						-- map has cells like the original (better in-game performance); q3map then
 						-- aborts on some maps (mp_bocage, mp_neuville, trainstation). See readme.txt
+
+drop_sliver_faces = 1	-- 1 drops brush faces thinner than 0.1 units when the brush grows by at most
+						-- 0.5 units without them (q3map gets a line from their rounded points)
+
+terrain_from_collision = 1	-- CoD1: 1 writes the colliding terrain as the original grids, stored exactly in the
+						-- patch collision lump (the drawn terrain is simplified, it gives many small patches)
+
+snap_terrain = 1		-- CoD1: 1 moves terrain vertices within 0.35 units of a brush corner onto it
+						-- (the draw vertices are rounded; q3map fails on the slivers otherwise)

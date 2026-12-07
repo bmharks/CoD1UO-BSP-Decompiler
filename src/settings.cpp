@@ -282,6 +282,27 @@ int initialise_settings(Settings &settings, const char *filename)
         }
         lua_pop(lua_state, 1);
 
+        lua_getglobal(lua_state, "drop_sliver_faces");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.drop_sliver_faces = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        lua_getglobal(lua_state, "terrain_from_collision");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.terrain_from_collision = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        lua_getglobal(lua_state, "snap_terrain");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.snap_terrain = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
         ////////////////
 
     }
