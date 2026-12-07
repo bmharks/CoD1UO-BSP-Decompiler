@@ -471,6 +471,7 @@ namespace
 
         std::vector<Entry> brushes;
         std::unordered_map<long long, std::vector<unsigned int> > cells;
+        std::unordered_map<long long, std::vector<Position> > corners; // brush corners, in 1 unit cells
 
         static long long key(long long x, long long y, long long z)
         {
@@ -501,6 +502,72 @@ namespace
                 for (long long y = cell(entry.mins.y - FACE_EPSILON); y <= cell(entry.maxs.y + FACE_EPSILON); y++)
                     for (long long z = cell(entry.mins.z - FACE_EPSILON); z <= cell(entry.maxs.z + FACE_EPSILON); z++)
                         cells[key(x, y, z)].push_back(id);
+
+            // the corners: the points of the face windings (as brush_faces computes them)
+            for (size_t i = 0; i < planes.size(); i++)
+            {
+                Winding winding = base_winding(planes[i].normal, planes[i].distance);
+                for (size_t j = 0; j < planes.size() && !winding.empty(); j++)
+                {
+                    if (j != i && !same_plane(planes[i].normal, planes[i].distance, planes[j].normal, planes[j].distance))
+                    {
+                        clip_winding(winding, planes[j].normal, planes[j].distance);
+                    }
+                }
+                if (winding.size() < 3 || winding_area(winding) < 0.01)
+                {
+                    continue;
+                }
+                for (size_t k = 0; k < winding.size(); k++)
+                {
+                    Position corner(snap(winding[k].x), snap(winding[k].y), snap(winding[k].z));
+                    std::vector<Position> &list = corners[key((long long) floor(corner.x), (long long) floor(corner.y), (long long) floor(corner.z))];
+                    bool known = false;
+                    for (size_t c = 0; c < list.size() && !known; c++)
+                    {
+                        known = (list[c] - corner).length() < 0.001;
+                    }
+                    if (!known)
+                    {
+                        list.push_back(corner);
+                    }
+                }
+            }
+        }
+
+        // the brush corner nearest to the point within tolerance (on every axis), false for none;
+        // a point already on a corner has none to move to
+        bool nearest_corner(const Position &point, double tolerance, Position &result) const
+        {
+            double best = tolerance;
+            bool found = false;
+            long long x0 = (long long) floor(point.x), y0 = (long long) floor(point.y), z0 = (long long) floor(point.z);
+            for (long long x = x0 - 1; x <= x0 + 1; x++)
+                for (long long y = y0 - 1; y <= y0 + 1; y++)
+                    for (long long z = z0 - 1; z <= z0 + 1; z++)
+                    {
+                        std::unordered_map<long long, std::vector<Position> >::const_iterator it = corners.find(key(x, y, z));
+                        if (it == corners.end())
+                        {
+                            continue;
+                        }
+                        for (size_t c = 0; c < it->second.size(); c++)
+                        {
+                            const Position &corner = it->second[c];
+                            double d = std::max(fabs(corner.x - point.x), std::max(fabs(corner.y - point.y), fabs(corner.z - point.z)));
+                            if (d < 1e-6)
+                            {
+                                return false;
+                            }
+                            if (d <= best)
+                            {
+                                best = d;
+                                result = corner;
+                                found = true;
+                            }
+                        }
+                    }
+            return found;
         }
 
         // true if the point lies on a face of a brush with the given orientation and material
@@ -2933,6 +3000,7 @@ namespace
     const double TJ_LINE_EPSILON = 0.3;       // distance of a vertex to a straight border (draw vertices are rounded)
     const double TJ_OUTSIDE_EPSILON = 0.01;   // barycentric tolerance for samples just outside a border moved by a collapse
     const double SLIVER_HEIGHT = 0.1;         // triangles thinner than this are not written
+    const double CORNER_SNAP = 0.35;          // terrain vertices this close to a brush corner are moved onto it
     const double TJ_MIN_AREA = 0.01;          // twice the area of the smallest triangle created
     const double TJ_ST_EPSILON = 0.001;       // allowed change of interpolated texture coordinates
     const double TJ_COLOR_EPSILON = 1.0;      // allowed change of interpolated colours (0-255)
@@ -3401,8 +3469,25 @@ namespace
         return (unsigned int) (size / 8.0 + 0.5) * 8;
     }
 
+    typedef std::unordered_map<unsigned int, Position> MovedVertices; // draw vertex: its new position
+
+    // the draw vertex to write: moved where the table says
     template <typename DrawVertex>
-    void write_strip_patch(FILE *output, const DrawVertex *vertices, const QuadStrip &strip, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin)
+    DrawVertex placed_vertex(const DrawVertex *vertices, unsigned int index, const MovedVertices &moved)
+    {
+        DrawVertex vertex = vertices[index];
+        MovedVertices::const_iterator it = moved.find(index);
+        if (it != moved.end())
+        {
+            vertex.position[0] = (float) it->second.x;
+            vertex.position[1] = (float) it->second.y;
+            vertex.position[2] = (float) it->second.z;
+        }
+        return vertex;
+    }
+
+    template <typename DrawVertex>
+    void write_strip_patch(FILE *output, const DrawVertex *vertices, const QuadStrip &strip, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin, const MovedVertices &moved)
     {
         std::string name = map_texture_name(material, settings, settings.caulk_triangles);
         unsigned int columns = strip.top.size();
@@ -3412,18 +3497,18 @@ namespace
         fprintf(output, "(");
         for (unsigned int c = 0; c < columns; c++)
         {
-            write_vertex(output, vertices[strip.top[c]], settings, c < strip.turned.size() && strip.turned[c], origin);
+            write_vertex(output, placed_vertex(vertices, strip.top[c], moved), settings, c < strip.turned.size() && strip.turned[c], origin);
         }
         fprintf(output, " )\n(");
         for (unsigned int c = 0; c < columns; c++)
         {
-            write_vertex(output, vertices[strip.bottom[c]], settings, false, origin);
+            write_vertex(output, placed_vertex(vertices, strip.bottom[c], moved), settings, false, origin);
         }
         fprintf(output, " )\n)\n  }\n }\n");
     }
 
     template <typename DrawVertex>
-    void write_grid_patch(FILE *output, const DrawVertex *vertices, const QuadGrid &grid, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin)
+    void write_grid_patch(FILE *output, const DrawVertex *vertices, const QuadGrid &grid, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin, const MovedVertices &moved)
     {
         std::string name = map_texture_name(material, settings, settings.caulk_triangles);
 
@@ -3434,7 +3519,7 @@ namespace
             for (unsigned int j = 0; j < grid.width(); j++)
             {
                 bool turned = i + 1 < grid.height() && j + 1 < grid.width() && grid.turned[i][j];
-                write_vertex(output, vertices[grid.rows[i][j]], settings, turned, origin);
+                write_vertex(output, placed_vertex(vertices, grid.rows[i][j], moved), settings, turned, origin);
             }
             fprintf(output, " )\n");
         }
@@ -3445,7 +3530,7 @@ namespace
     // (single ones, irregular areas) as strips. Small grids are left to the strips: with fan steps
     // those chain irregular meshes (simplified boulders) into fewer patches than 1 x 1 grids would.
     template <typename DrawVertex>
-    void write_patches(FILE *output, const DrawVertex *vertices, const std::vector<IndexedTriangle> &triangles, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin)
+    void write_patches(FILE *output, const DrawVertex *vertices, const std::vector<IndexedTriangle> &triangles, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin, const MovedVertices &moved)
     {
         std::vector<QuadGrid> grids;
         std::vector<IndexedTriangle> rest;
@@ -3458,15 +3543,82 @@ namespace
         GridBuilder(triangles, normals).build(MAX_PATCH_SIZE, MIN_GRID_QUADS, grids, rest);
         for (size_t i = 0; i < grids.size(); i++)
         {
-            write_grid_patch(output, vertices, grids[i], material, contents, lightmap_sample_size, settings, origin);
+            write_grid_patch(output, vertices, grids[i], material, contents, lightmap_sample_size, settings, origin, moved);
         }
 
         std::vector<QuadStrip> strips;
         StripBuilder(rest).build(MAX_PATCH_SIZE, strips);
         for (size_t i = 0; i < strips.size(); i++)
         {
-            write_strip_patch(output, vertices, strips[i], material, contents, lightmap_sample_size, settings, origin);
+            write_strip_patch(output, vertices, strips[i], material, contents, lightmap_sample_size, settings, origin, moved);
         }
+    }
+
+    // Draw vertices are rounded (to about 0.25 units). Where terrain meets a brush, its vertices
+    // are then a little off the brush's corners: q3map merges and splits the surfaces there and
+    // gets slivers between the two edges that it cannot triangulate ("code bug: triangulation
+    // failed!"). Terrain vertices within CORNER_SNAP of a brush corner are moved onto it, unless
+    // that makes one of their triangles a sliver or turns it over. Fills moved, returns the count.
+    template <typename DrawVertex>
+    unsigned int snap_to_brush_corners(const DrawVertex *vertices, const std::vector<IndexedTriangle> &triangles, const BrushLookup &lookup, MovedVertices &moved)
+    {
+        moved.clear();
+        std::unordered_map<unsigned int, std::vector<size_t> > uses; // vertex: its triangles
+        for (size_t i = 0; i < triangles.size(); i++)
+        {
+            for (int v = 0; v < 3; v++)
+            {
+                unsigned int index = triangles[i].v[v];
+                if (!uses.count(index))
+                {
+                    Position corner;
+                    if (lookup.nearest_corner(vertex_position(vertices[index]), CORNER_SNAP, corner))
+                    {
+                        moved[index] = corner;
+                    }
+                }
+                uses[index].push_back(i);
+            }
+        }
+
+        // undo the moves that spoil a triangle, until none does
+        std::vector<size_t> check;
+        for (MovedVertices::const_iterator it = moved.begin(); it != moved.end(); ++it)
+        {
+            check.insert(check.end(), uses[it->first].begin(), uses[it->first].end());
+        }
+        while (!check.empty())
+        {
+            std::vector<size_t> next;
+            for (size_t c = 0; c < check.size(); c++)
+            {
+                const IndexedTriangle &triangle = triangles[check[c]];
+                Position before[3], after[3];
+                for (int v = 0; v < 3; v++)
+                {
+                    before[v] = vertex_position(vertices[triangle.v[v]]);
+                    MovedVertices::const_iterator it = moved.find(triangle.v[v]);
+                    after[v] = (it != moved.end()) ? it->second : before[v];
+                }
+                Vector normal_before = cross(before[1] - before[0], before[2] - before[0]);
+                Vector normal_after = cross(after[1] - after[0], after[2] - after[0]);
+                double longest = std::max((after[1] - after[0]).length(), std::max((after[2] - after[1]).length(), (after[0] - after[2]).length()));
+                double area = normal_after.length();
+                if (area >= 0.001 && area / longest >= SLIVER_HEIGHT && dot(normal_before, normal_after) > 0.0)
+                {
+                    continue;
+                }
+                for (int v = 0; v < 3; v++)
+                {
+                    if (moved.erase(triangle.v[v]))
+                    {
+                        next.insert(next.end(), uses[triangle.v[v]].begin(), uses[triangle.v[v]].end());
+                    }
+                }
+            }
+            check.swap(next);
+        }
+        return moved.size();
     }
 
     template <typename DrawVertex>
@@ -3498,7 +3650,7 @@ namespace
     }
 
     template <typename DrawVertex>
-    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const CurveSet *curve_set, const Position &origin, const std::vector<int> &soup_groups, int group, unsigned int &written, unsigned int &skipped)
+    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const CurveSet *curve_set, const Position &origin, const std::vector<int> &soup_groups, int group, unsigned int &written, unsigned int &skipped, unsigned int &snapped)
     {
         const DrawVertex *vertices = bsp->array<DrawVertex>(DRAWVERTICES);
         const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
@@ -3593,6 +3745,12 @@ namespace
 
             if (settings.map_version == 1)
             {
+                MovedVertices moved;
+                if (settings.map_brushes)
+                {
+                    snapped += snap_to_brush_corners(vertices, triangles, lookup, moved);
+                }
+
                 // triangles which did not collide in the original are written as separate,
                 // non-colliding patches
                 unsigned int contents = material_contents(bsp, soup.material_id);
@@ -3610,7 +3768,7 @@ namespace
 
                 for (int g = 0; g < 2; g++)
                 {
-                    write_patches(output, vertices, groups[g], material, g ? (contents | CONTENTS_NONCOLLIDING) : contents, lightmap_sample_size, settings, origin);
+                    write_patches(output, vertices, groups[g], material, g ? (contents | CONTENTS_NONCOLLIDING) : contents, lightmap_sample_size, settings, origin, moved);
                 }
             }
             else
@@ -4748,7 +4906,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     }
 
     unsigned int brush_total = 0, brush_failed = 0, side_dropped = 0;
-    unsigned int triangles_written = 0, triangles_skipped = 0;
+    unsigned int triangles_written = 0, triangles_skipped = 0, triangles_snapped = 0;
 
     Model *models = bsp->array<Model>(MODELS);
     unsigned int model_count = bsp->size(MODELS);
@@ -4987,7 +5145,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         {
             if (bsp->cod_version == 1)
             {
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, origin, soup_groups, -1, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped);
 
                 // the curves which are not drawn (tool materials) collide in the world
                 if (m == 0)
@@ -5003,7 +5161,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
             }
             else if (bsp->cod_version == 2)
             {
-                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, NULL, origin, soup_groups, -1, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, NULL, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped);
             }
         }
 
@@ -5029,7 +5187,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                     fclose(group_files[g]);
                     group_files[g] = NULL;
                 }
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, origin, soup_groups, (int) g, triangles_written, triangles_skipped);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, origin, soup_groups, (int) g, triangles_written, triangles_skipped, triangles_snapped);
                 fprintf(output, "}\n");
             }
         }
@@ -5060,6 +5218,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         printf("    %u curves written (%u fitted from their triangles, %u not drawn), %u left as terrain\n", curves.fitted + curves.undrawn, curves.fitted, curves.undrawn, curves.skipped);
     }
     printf("    %u triangles written, %u skipped (part of a brush face)\n", triangles_written, triangles_skipped);
+    if (triangles_snapped)
+    {
+        printf("    %u terrain vertices moved onto brush corners (up to %g units; the draw vertices are rounded)\n", triangles_snapped, CORNER_SNAP);
+    }
 }
 
 void map_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, unsigned int &entity_i)

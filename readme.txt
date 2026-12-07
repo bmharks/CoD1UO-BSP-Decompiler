@@ -117,6 +117,16 @@ Several problems in the generated .map, each one fatal for q3map:
   fail to triangulate. They are not written; q3map closes the T-junctions they
   leave.
 
+- Where terrain meets a brush, the rounded draw vertices lie up to about 0.3
+  units off the brush's corners. q3map then finds slivers between the two
+  edges and stops with "code bug: triangulation failed!" (in Salerno: a
+  gable face and the roof underside next to it). Terrain vertices within
+  0.35 units of a brush corner are now moved onto it (CORNER_SNAP,
+  snap_to_brush_corners in src/map.cpp). A move is undone if it would make
+  one of the vertex's triangles a sliver or turn it over: two corners of a
+  triangle moved onto the same point give q3map a degenerate triangle
+  (DeriveTextureVectors).
+
 - Brush models are stored relative to their entity's "origin" key. The compiler
   removes the origin brush. Brush points are now offset by the origin, and an
   8x8x8 common/origin brush is written back.
