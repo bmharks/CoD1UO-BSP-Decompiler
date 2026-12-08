@@ -228,7 +228,12 @@ Those are fitted from the draw triangles (CurveSet in src/map.cpp):
 - Each vertex gets its (u, v) on the curve; on closed curves the seam has two,
   and each triangle takes the ones closest together. q3map tessellates at
   fractions of 1/2^n per bezier block but rounds the vertex positions, so the
-  parameters are snapped to 1/16.
+  parameters are snapped to 1/16. Where a brush cuts a curve, the compiler
+  adds vertices at the cut (Dawnville-StationN: beams through a round post).
+  Their parameters are anywhere; snapping them (up to 0.02) puts their
+  values in the wrong place. When a piece does not fit, it is tried again
+  without the vertices that needed more than 0.002 of snapping
+  (Sample::on_grid, GRID_SNAP).
 - s, t and the colour are linear in the control point values: a least squares
   fit. Points no vertex decides (q3map does not subdivide flat directions) are
   set by a weak regularisation: no twist (s along one direction, t along the
@@ -236,10 +241,23 @@ Those are fitted from the draw triangles (CurveSet in src/map.cpp):
 - The compiler adds a whole number to s and t per surface, and a curve is
   often several surfaces. Pieces are added outwards from the first one; each
   takes the whole number shift of a vertex it shares with the pieces before.
+  Pieces that share no vertex (the compiler cut the curve apart or left
+  parts out) come last and take the whole number nearest to the fit of the
+  others, if all their vertices are within 0.3 of it (PREDICTION). A wrong
+  whole number would look the same for a tiling texture, and the result must
+  still pass the fit below.
 - A curve is written only if the fit reproduces every vertex (s, t within
   0.001, colour within 2), stays in their range between them, and all of its
-  pieces connect. Otherwise its triangles stay terrain patches. The written
-  curve's triangles are not written again.
+  pieces connect. The written curve's triangles are not written again.
+- Otherwise, with approximate_curves = 1 (settings.lua, default), all pieces
+  are fitted together, largest first, each shifted by the whole number
+  nearest the fit of those before, without the brush cut vertices. If that
+  reproduces every vertex within 0.05 in s and t and 8 in colour, the curve
+  is written with those values (approximate_fit). Curves left as terrain
+  are drawn from the compiler's tessellation, cut by the brushes around
+  them, and q3map often fails to triangulate those patches ("triangulation
+  failed!"): of 69 custom maps that failed so, 42 failed on such a patch.
+  The rest stay terrain patches.
 
 The source map transposes the grid: patchDef5 ( 9 3 ... ) has 9 rows of 3
 points where lump 24 stores 3 rows of 9. The header written is
@@ -447,6 +465,114 @@ Still failing, not addressed (counts from the first full run):
 - The Windows Code::Blocks project was not rebuilt. src/settings.cpp now
   includes <lua/lua.h>, or <lua.h> when that is missing; check the Lua include
   path. A Makefile for Linux builds to bin/bsp_decompiler.
+
+
+To do (custom map failures, batch run of 2026-12-08)
+---------------------------------------------------
+
+State: of the 2138 files in maps/, 1752 recompile, 251 fail, 135 are skipped.
+The failures are in custom_test/batch/failed.log (file, map, stage, reason,
+folder); each folder under custom_test/batch/failed/ has the original pk3
+contents (original/), the decompiled .map (<map>/decompile/data/) and the
+q3map logs (<map>/bsp_16*.log, vis.log). Work on one map, fix the decompiler,
+check that map and a few that pass (mp_harbor, bastogne, In_the_Trenches,
+mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
+
+1. vis: "Leaf with too many portals" (56) and "Leaf with too many faces" (8)
+   Maps (portals): Algiers_Final_v2, colombia, Big_House, LS_Darkness,
+   NEV_CodeRed, No_escape, RATS, SnowDay, ... (grep failed.log).
+   Maps (faces): Wrong_Turn, gsc_pillars, gsc_pillars2, mp_african_onslaught,
+   mp_telemark, mp_uo_telemark, mp_DW_CLANS_DEUTSCHER_FLUGHAFEN_UO,
+   residenz_zu_wuerzburg.
+   The bsp step passes; vis stops. The originals have vis (otherwise the
+   script accepts "no vis, like the original"), so our map has more, smaller
+   leaves than the original compile. Not investigated. Leads:
+   - compare the leaf / portal counts of the recompiled BSP with the original
+     (lumps of the BSP; q3map's bsp log prints portal and leaf counts);
+   - brushes or patches written as structural that were detail in the
+     original (contents flags of brush sides and patch headers; CONTENTS_DETAIL
+     0x8000000), e.g. the terrain grids from the patch collision lump now
+     written with material_contents() of the material;
+   - whether these maps compile with map_portals = 1 (cell portals) or with
+     vis -fast only.
+   vis is run with -fast by the test script; check whether the limit is hit
+   in the portal flow or while loading.
+
+2. Leaks: "******* leaked *******" in the bsp log, then vis fails with
+   "LoadPortals: couldn't read ....prt" (no portal file is written for a
+   leaking map) (12).
+   Maps: Levante, Levante_2, WIA_Vehicles, bleicherode_beta, brawl_ctf,
+   REV_Infiltration_UO, mp_javhouse1.0, rev_infiltrateb4, vaddhe_b,
+   mp_wreckb1, Infiltration, mp_Biggerbrecourt. They leaked in earlier runs
+   too (not caused by the latest fixes).
+   q3map writes a .lin leak line next to the .bsp (maps/test/<name>.lin in
+   the job's game folder; keep it): its points lead from the entity outside
+   to the hole. Leads: a sealing brush missing or dropped (brush with < 6
+   sides, "skipped" in the decompile log), sliver faces dropped by
+   drop_sliver_faces, a common/trigger or other tool side written as caulk
+   (brush_side_texture), or a gap from rounded brush points. If the original
+   has no vis (lump 28 empty or 1 cluster), the script should also accept
+   these as "no vis, like the original": check whether it does when the
+   failure is LoadPortals rather than a vis error.
+
+4. Small ones
+   a. mp_st_come_dumont: two key/value pairs joined on one line of the entity
+      lump: "origin" "-1076 -2320 -76"angles" "0 90 0". The line parser
+      (Lump<Entity>::read in BSP/src/bsp.cpp) takes the value up to the last
+      quote, so the key becomes origin with a broken value. Split a line with
+      6 quotes where the 4th is followed directly by a key: "k1" "v1"k2" "v2".
+   b. MAX_MAP_PATCHCOLLIDES (6): BHC-UOTraining, island_assault_raw,
+      mp_haugesund_docks, trenchville, trenchville_beta2,
+      research_facility_ru. MAX_MAP_DRAW_INDEXES (4): feupsy,
+      mp_uo_vitebsk_final, rakekniven_cemetery_beta3, temples.
+      BHC-UOTraining: its 595 curves are not fitted ("595 left as terrain"
+      in the decompile log) and become about 9600 terrain patches. Debugged
+      in CurveSet::build (src/map.cpp): each curve's draw triangles are split
+      into many components of 1-6 triangles, and only vertices on the curve's
+      edges (u = 0 or v = 0) lie within EPS (0.05) of the collision curve;
+      interior vertices do not, so pieces have few samples, fits() fails and
+      the texture shift between pieces cannot be found. Find out why the
+      interior draw vertices are off the curve (another tessellation, LOD,
+      rounding?) before changing EPS. Tried and reverted (no effect): splitting
+      components to the curve's bounds; shifting unconnected pieces to the
+      fit so far. Check the other maps' decompile logs for "left as terrain"
+      first; the ones without unfitted curves need another cause (terrain
+      not covered by the collision grids: non-colliding terrain, single
+      triangles).
+   c. Missing shader types in the UO tools: world/nonsolid (mp_market),
+      world/bswat (swat_deathtrap). Could be mapped to a known type, or the
+      shader file left out.
+
+5. "triangulation failed!" on curves left as terrain (work in progress)
+   Of the 69 maps failing with problem points, 42 fail on a patch surface
+   (distance from the points to the patch triangles, not to the vertices:
+   the points are often in the middle of long edges, so the script's lift
+   repair, which moves vertices within 1 unit, cannot reach them). In 22 of
+   29 checked, the patch is a curve left as terrain. Fixed so far (curve
+   fitting: brush cut vertices, prediction of unconnected pieces,
+   approximate_curves): 13 of the 42 now pass the bsp step (Les_Ouillers,
+   Dawnville-StationN, mp_uo_Ghost_Park, mp_zonnendorf, grasovka,
+   mp_methlab, peds_parkour, viaduct; River_2_sd, River_3_sd, User-Vitebsk
+   reach MAX_MAP_LIGHTING, the marsh maps MAX_WINDINGS_PER_CELL; both have
+   retries in the script). mp_uo_mine216 passed before approximate_curves
+   and fails now at a sewer pipe whose curves are still terrain; the two
+   approximated curves are far from it (the BSP tree changes and splits the
+   pipe differently). Left to do:
+   - Curves where two pieces disagree at the same (u, v) (z_dcoy_office,
+     metal@blue_pitted near -451 661 170: t = -2.09 and -1.64 at u 2.5
+     v 0.5). Probably two overlapping curves with different mappings (a
+     duplicate, or the back side), and pieces of one are taken for the
+     other. Assign each piece to the curve it fits best, or reject pieces
+     that conflict with the others.
+   - Diagnose the other reasons per map: counters for "component larger
+     than the curve's bounds", "vertex not on the curve", "piece fit fails",
+     "range check" (added and removed again during debugging; the counts
+     are quick to add back in CurveSet::build).
+   - The rest of the 42 (7 with points not in any curve: bas_farm_b2,
+     mp_baupte_d1/n1, modern_shit_sd, mp_laboratories, mp_ouistreham_beta,
+     z_mp_thunderville_v2_r), and the 23 failing near a patch.
+   Test: scratch one_bsp.sh-style loop (decompile + one q3map bsp run per map,
+   about 10-60 s each).
 
 
 How cell portals are rebuilt

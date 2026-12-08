@@ -37,6 +37,7 @@ struct Settings
     std::string game_path; // folder with the game's .pk3 files (texture sizes)
     bool map_portals;      // CoD1: rebuild the cell portal brushes
     bool terrain_from_collision; // CoD1: write terrain patches from the exact grids of the patch collision lump
+    bool approximate_curves; // CoD1: curves that do not fit exactly are written with approximate texture coordinates
     bool snap_terrain;     // CoD1: move terrain vertices onto the brush corners they were rounded from
     bool drop_sliver_faces; // drop brush faces thinner than 0.1 units (if the brush stays nearly the same)
 
@@ -68,6 +69,7 @@ struct Settings
         layer_split(false),
         map_portals(false),
         terrain_from_collision(true),
+        approximate_curves(true),
         snap_terrain(true),
         drop_sliver_faces(true)
     {

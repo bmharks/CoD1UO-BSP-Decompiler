@@ -36,5 +36,8 @@ drop_sliver_faces = 1	-- 1 drops brush faces thinner than 0.1 units when the bru
 terrain_from_collision = 1	-- CoD1: 1 writes the colliding terrain as the original grids, stored exactly in the
 						-- patch collision lump (the drawn terrain is simplified, it gives many small patches)
 
+approximate_curves = 1	-- CoD1: 1 writes curves whose draw triangles do not fit exactly as curves with
+						-- approximate texture coordinates (within 0.05), not as terrain
+
 snap_terrain = 1		-- CoD1: 1 moves terrain vertices within 0.35 units of a brush corner onto it
 						-- (the draw vertices are rounded; q3map fails on the slivers otherwise)

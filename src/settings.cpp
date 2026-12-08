@@ -296,6 +296,13 @@ int initialise_settings(Settings &settings, const char *filename)
         }
         lua_pop(lua_state, 1);
 
+        lua_getglobal(lua_state, "approximate_curves");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.approximate_curves = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
         lua_getglobal(lua_state, "snap_terrain");
         if (lua_isnumber(lua_state, -1))
         {

@@ -980,6 +980,10 @@ namespace
         static const double TJUNCTION;  // max. distance of other vertices of its triangles (q3map adds
                                         // the vertices of surfaces that touch it to its edges)
         static const double TOLERANCE_ST;
+        static const double GRID_SNAP;
+        static const double PREDICTION;
+        static const double APPROXIMATE_ST;     // max. texture coordinate error of an approximate fit
+        static const double APPROXIMATE_COLOUR; // max. colour error of an approximate fit // max. distance of an unconnected piece's texture coordinates to the fit  // max. snap of the parameters of a tessellation vertex
         static const double TOLERANCE_COLOUR;
         static const int GRID = 8;      // search steps per bezier block
         static const int CHANNELS = 6;
@@ -987,10 +991,13 @@ namespace
         std::vector<Curve> curves;
         std::unordered_map<unsigned int, std::vector<unsigned int> > soup_curves; // soup -> curves
         std::set<unsigned int> claimed;  // draw triangles (index into DRAWINDICES) of the curves
-        unsigned int fitted, undrawn, skipped;
+        unsigned int fitted, undrawn, skipped, approximated;
+        bool approximate; // write curves that do not fit exactly with approximate texture coordinates
 
         CurveSet() :
             fitted(0),
+            approximated(0),
+            approximate(false),
             undrawn(0),
             skipped(0)
         {
@@ -1139,9 +1146,18 @@ namespace
 
         struct Sample
         {
-            double u, v;
+            double u, v;           // snapped to the tessellation (see snap)
+            double raw_u, raw_v;   // as located
             Position position;
             double value[CHANNELS];
+
+            // at a tessellation vertex: the parameters needed (almost) no snapping. The compiler
+            // also adds vertices where brushes cut the curve; their parameters are anywhere, and
+            // snapping them to the nearest tessellation step puts their values in the wrong place.
+            bool on_grid() const
+            {
+                return fabs(u - raw_u) < GRID_SNAP && fabs(v - raw_v) < GRID_SNAP;
+            }
         };
 
         // least squares control point values; a weak regularisation decides the points the
@@ -1290,7 +1306,39 @@ namespace
         }
 
         // the fit reproduces the vertices; with range, it also stays within their values
-        static bool fits(const Curve &curve, const std::vector<Sample> &samples, const std::vector<double> &values, bool range)
+        // the whole-texture shift of a piece's texture coordinates to the fitted values; false if
+        // a vertex is further than PREDICTION from them after the shift
+        static bool predicted_shift(const Curve &curve, const std::vector<double> &values, const std::vector<Sample> &added, double shift[2])
+        {
+            if (added.empty() || values.empty())
+            {
+                return false;
+            }
+            for (int c = 0; c < 2; c++)
+            {
+                std::vector<double> difference;
+                double sum = 0.0;
+                for (size_t i = 0; i < added.size(); i++)
+                {
+                    double out[CHANNELS];
+                    evaluate(curve, values, added[i].u, added[i].v, out);
+                    difference.push_back(added[i].value[c] - out[c]);
+                    sum += difference.back();
+                }
+                shift[c] = floor(sum / difference.size() + 0.5);
+                for (size_t i = 0; i < difference.size(); i++)
+                {
+                    if (fabs(difference[i] - shift[c]) > PREDICTION)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        static bool fits(const Curve &curve, const std::vector<Sample> &samples, const std::vector<double> &values, bool range,
+                         double tolerance_st = TOLERANCE_ST, double tolerance_colour = TOLERANCE_COLOUR)
         {
             // between the triangles' vertices the values stay in their range (where the vertices do
             // not decide the parameters, e.g. nearly collapsed curves, the fit can run away)
@@ -1346,7 +1394,7 @@ namespace
                 evaluate(curve, values, samples[s].u, samples[s].v, out);
                 for (int c = 0; c < CHANNELS; c++)
                 {
-                    if (fabs(out[c] - samples[s].value[c]) > (c < 2 ? TOLERANCE_ST : TOLERANCE_COLOUR))
+                    if (fabs(out[c] - samples[s].value[c]) > (c < 2 ? tolerance_st : tolerance_colour))
                     {
                         return false;
                     }
@@ -1601,8 +1649,10 @@ namespace
                             Sample sample;
                             // q3map tessellates at fractions 1 / 2^n of a block, and rounds the
                             // positions of the vertices (to 1/4 units?), which moves them off
-                            sample.u = snap((*found[k])[best[k]].first);
-                            sample.v = snap((*found[k])[best[k]].second);
+                            sample.raw_u = (*found[k])[best[k]].first;
+                            sample.raw_v = (*found[k])[best[k]].second;
+                            sample.u = snap(sample.raw_u);
+                            sample.v = snap(sample.raw_v);
                             const DrawVertex1 &vertex = vertices[v[k]];
                             sample.position = vertex_position(vertex);
                             if ((point(curve, (*found[k])[best[k]].first, (*found[k])[best[k]].second) - sample.position).length() > EPS)
@@ -1634,13 +1684,20 @@ namespace
 
                 // the compiler shifts the texture coordinates of each surface by whole textures;
                 // each piece is brought to the ones fitted so far by a vertex they share, so the
-                // pieces are added outwards from the first one. A curve with a piece that is not
-                // connected (or does not fit) is left as terrain: the shift would be a guess.
+                // pieces are added outwards from the first one. Pieces that share no vertex with
+                // them (the compiler cut the curve apart, or left parts out) come last: they are
+                // shifted to the fit of the others, if all their vertices are within PREDICTION of
+                // whole textures from it. A piece that does not fit leaves the curve as terrain.
                 std::vector<bool> done(pieces.size(), false);
-                bool rejected = false, progress = true;
+                bool rejected = false, progress = true, predict = false;
                 while (progress)
                 {
                     progress = false;
+                    std::vector<double> predicted;
+                    if (predict)
+                    {
+                        solve(curve, samples, predicted);
+                    }
                     for (size_t pi = 0; pi < pieces.size(); pi++)
                     {
                         if (done[pi])
@@ -1664,6 +1721,10 @@ namespace
                                 }
                             }
                         }
+                        if (!shared && predict)
+                        {
+                            shared = predicted_shift(curve, predicted, added, shift);
+                        }
                         if (!shared)
                         {
                             continue;
@@ -1682,11 +1743,34 @@ namespace
                         solve(curve, combined, values);
                         if (!fits(curve, combined, values, false))
                         {
+                            // without the vertices of brush cuts (see Sample::on_grid)
+                            std::vector<Sample> grid_only;
+                            for (size_t i = 0; i < added.size(); i++)
+                            {
+                                if (added[i].on_grid())
+                                {
+                                    grid_only.push_back(added[i]);
+                                }
+                            }
+                            if (!grid_only.empty() && grid_only.size() < added.size())
+                            {
+                                combined = samples;
+                                combined.insert(combined.end(), grid_only.begin(), grid_only.end());
+                                solve(curve, combined, values);
+                            }
+                        }
+                        if (!fits(curve, combined, values, false))
+                        {
                             rejected = true;
                             continue;
                         }
                         samples.swap(combined);
                         accepted.push_back(pieces[pi].first);
+                    }
+                    if (!progress && !predict && !samples.empty())
+                    {
+                        predict = true;
+                        progress = true;
                     }
                 }
                 rejected = rejected || std::find(done.begin(), done.end(), false) != done.end();
@@ -1696,6 +1780,12 @@ namespace
                     solve(curve, samples, curve.values);
                     if (rejected || !fits(curve, samples, curve.values, true))
                     {
+                        if (approximate && approximate_fit(curve, pieces, accepted))
+                        {
+                            claim(curve, c, components, accepted);
+                            approximated++;
+                            continue;
+                        }
                         curve.skip = true;
                         skipped++;
                         continue;
@@ -1709,6 +1799,11 @@ namespace
                     }
                     soup_curves[curve.soup].push_back(c);
                     fitted++;
+                }
+                else if (!curve.skip && approximate && !pieces.empty() && approximate_fit(curve, pieces, accepted))
+                {
+                    claim(curve, c, components, accepted);
+                    approximated++;
                 }
                 else if (curve.skip || near)
                 {
@@ -1729,6 +1824,84 @@ namespace
                     skipped++;
                 }
             }
+        }
+
+        void claim(Curve &curve, unsigned int c, std::vector<Component> &components, const std::vector<unsigned int> &used)
+        {
+            curve.soup = components[used[0]].soup;
+            curve.skip = false;
+            for (size_t i = 0; i < used.size(); i++)
+            {
+                components[used[i]].claimed = true;
+                claimed.insert(components[used[i]].triangles.begin(), components[used[i]].triangles.end());
+            }
+            soup_curves[curve.soup].push_back(c);
+        }
+
+        // when the exact fit fails: a least-squares fit of all pieces, each shifted by whole textures
+        // to the fit of the ones before it (largest first), without the vertices of brush cuts.
+        // Accepted if every vertex is within APPROXIMATE_ST / APPROXIMATE_COLOUR of it. The curve is
+        // then written as a curve, with texture coordinates slightly off, instead of as terrain that
+        // q3map may fail to triangulate (the tessellation is cut by brushes, see Sample::on_grid).
+        static bool approximate_fit(Curve &curve, const std::vector<std::pair<unsigned int, std::vector<Sample> > > &pieces, std::vector<unsigned int> &used)
+        {
+            std::vector<std::pair<size_t, size_t> > order; // samples, piece
+            std::vector<std::vector<Sample> > kept(pieces.size());
+            for (size_t i = 0; i < pieces.size(); i++)
+            {
+                for (size_t k = 0; k < pieces[i].second.size(); k++)
+                {
+                    if (pieces[i].second[k].on_grid())
+                    {
+                        kept[i].push_back(pieces[i].second[k]);
+                    }
+                }
+                if (kept[i].empty())
+                {
+                    kept[i] = pieces[i].second;
+                }
+                order.push_back(std::make_pair(kept[i].size(), i));
+            }
+            std::sort(order.rbegin(), order.rend());
+
+            std::vector<Sample> samples;
+            std::vector<unsigned int> taken;
+            for (size_t o = 0; o < order.size(); o++)
+            {
+                std::vector<Sample> added = kept[order[o].second];
+                if (!samples.empty())
+                {
+                    std::vector<double> values;
+                    solve(curve, samples, values);
+                    for (int c = 0; c < 2; c++)
+                    {
+                        double sum = 0.0;
+                        for (size_t i = 0; i < added.size(); i++)
+                        {
+                            double out[CHANNELS];
+                            evaluate(curve, values, added[i].u, added[i].v, out);
+                            sum += added[i].value[c] - out[c];
+                        }
+                        double shift = floor(sum / added.size() + 0.5);
+                        for (size_t i = 0; i < added.size(); i++)
+                        {
+                            added[i].value[c] -= shift;
+                        }
+                    }
+                }
+                samples.insert(samples.end(), added.begin(), added.end());
+                taken.push_back(pieces[order[o].second].first);
+            }
+
+            std::vector<double> values;
+            solve(curve, samples, values);
+            if (!fits(curve, samples, values, true, APPROXIMATE_ST, APPROXIMATE_COLOUR))
+            {
+                return false;
+            }
+            curve.values = values;
+            used = taken;
+            return true;
         }
 
         // a curve with a tool material: texture coordinates projected on its main plane
@@ -1787,6 +1960,10 @@ namespace
     const double CurveSet::EPS = 0.05;
     const double CurveSet::TJUNCTION = 1.0;
     const double CurveSet::TOLERANCE_ST = 0.001;
+    const double CurveSet::GRID_SNAP = 0.002;
+    const double CurveSet::PREDICTION = 0.3;
+    const double CurveSet::APPROXIMATE_ST = 0.05;
+    const double CurveSet::APPROXIMATE_COLOUR = 8.0;
     const double CurveSet::TOLERANCE_COLOUR = 2.0;
 
     ////////////////////////////////////////////////////////////////
@@ -5539,6 +5716,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     CurveSet curves;
     if (settings.map_version == 1 && bsp->cod_version == 1 && settings.map_triangles)
     {
+        curves.approximate = settings.approximate_curves;
         curves.build(bsp);
     }
 
@@ -5814,7 +5992,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     }
     if (!curves.curves.empty())
     {
-        printf("    %u curves written (%u fitted from their triangles, %u not drawn), %u left as terrain\n", curves.fitted + curves.undrawn, curves.fitted, curves.undrawn, curves.skipped);
+        printf("    %u curves written (%u fitted from their triangles, %u approximately, %u not drawn), %u left as terrain\n", curves.fitted + curves.approximated + curves.undrawn, curves.fitted, curves.approximated, curves.undrawn, curves.skipped);
     }
     printf("    %u triangles written, %u skipped (part of a brush face)\n", triangles_written - triangles_covered, triangles_skipped);
     if (grid_set)
