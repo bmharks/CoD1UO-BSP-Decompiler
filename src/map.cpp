@@ -1838,9 +1838,11 @@ namespace
             soup_curves[curve.soup].push_back(c);
         }
 
-        // when the exact fit fails: a least-squares fit of all pieces, each shifted by whole textures
-        // to the fit of the ones before it (largest first), without the vertices of brush cuts.
-        // Accepted if every vertex is within APPROXIMATE_ST / APPROXIMATE_COLOUR of it. The curve is
+        // when the exact fit fails: a least-squares fit of the pieces, each shifted by whole textures
+        // to the fit of the ones before it (largest first), without the vertices of brush cuts;
+        // pieces that do not agree with the others are left out (they stay terrain), as long as
+        // the rest hold at least half of the vertices. Accepted if every vertex is within
+        // APPROXIMATE_ST / APPROXIMATE_COLOUR of it. The curve is
         // then written as a curve, with texture coordinates slightly off, instead of as terrain that
         // q3map may fail to triangulate (the tessellation is cut by brushes, see Sample::on_grid).
         static bool approximate_fit(Curve &curve, const std::vector<std::pair<unsigned int, std::vector<Sample> > > &pieces, std::vector<unsigned int> &used)
@@ -1889,8 +1891,33 @@ namespace
                         }
                     }
                 }
-                samples.insert(samples.end(), added.begin(), added.end());
+                std::vector<Sample> combined(samples);
+                combined.insert(combined.end(), added.begin(), added.end());
+                if (!samples.empty())
+                {
+                    // a piece that does not agree with the others is left out: drawn surfaces of
+                    // the same material without collision (another curve, not in the collision
+                    // lump) can lie on this one with another mapping
+                    std::vector<double> values;
+                    solve(curve, combined, values);
+                    if (!fits(curve, combined, values, false, APPROXIMATE_ST, APPROXIMATE_COLOUR))
+                    {
+                        continue;
+                    }
+                }
+                samples.swap(combined);
                 taken.push_back(pieces[order[o].second].first);
+            }
+
+            // most of the curve's vertices
+            size_t total = 0;
+            for (size_t i = 0; i < kept.size(); i++)
+            {
+                total += kept[i].size();
+            }
+            if (samples.size() * 2 < total)
+            {
+                return false;
             }
 
             std::vector<double> values;

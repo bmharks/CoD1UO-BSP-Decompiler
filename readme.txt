@@ -249,11 +249,17 @@ Those are fitted from the draw triangles (CurveSet in src/map.cpp):
 - A curve is written only if the fit reproduces every vertex (s, t within
   0.001, colour within 2), stays in their range between them, and all of its
   pieces connect. The written curve's triangles are not written again.
-- Otherwise, with approximate_curves = 1 (settings.lua, default), all pieces
+- Otherwise, with approximate_curves = 1 (settings.lua, default), the pieces
   are fitted together, largest first, each shifted by the whole number
-  nearest the fit of those before, without the brush cut vertices. If that
-  reproduces every vertex within 0.05 in s and t and 8 in colour, the curve
-  is written with those values (approximate_fit). Curves left as terrain
+  nearest the fit of those before, without the brush cut vertices. A piece
+  that does not agree with the ones before (within 0.05) is left out: drawn
+  curves without collision are not in the collision lump, and one of the
+  same material can lie on a colliding curve with another mapping
+  (z_dcoy_office: two pipes in one place, t -2.09 and -1.64 at the same
+  point). The pieces kept must hold at least half of the vertices. If the
+  fit reproduces them within 0.05 in s and t and 8 in colour, the curve is
+  written with those values (approximate_fit); the pieces left out stay
+  terrain. Curves left as terrain
   are drawn from the compiler's tessellation, cut by the brushes around
   them, and q3map often fails to triangulate those patches ("triangulation
   failed!"): of 69 custom maps that failed so, 42 failed on such a patch.
@@ -550,20 +556,22 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
    repair, which moves vertices within 1 unit, cannot reach them). In 22 of
    29 checked, the patch is a curve left as terrain. Fixed so far (curve
    fitting: brush cut vertices, prediction of unconnected pieces,
-   approximate_curves): 13 of the 42 now pass the bsp step (Les_Ouillers,
-   Dawnville-StationN, mp_uo_Ghost_Park, mp_zonnendorf, grasovka,
-   mp_methlab, peds_parkour, viaduct; River_2_sd, River_3_sd, User-Vitebsk
-   reach MAX_MAP_LIGHTING, the marsh maps MAX_WINDINGS_PER_CELL; both have
-   retries in the script). mp_uo_mine216 passed before approximate_curves
-   and fails now at a sewer pipe whose curves are still terrain; the two
-   approximated curves are far from it (the BSP tree changes and splits the
-   pipe differently). Left to do:
-   - Curves where two pieces disagree at the same (u, v) (z_dcoy_office,
-     metal@blue_pitted near -451 661 170: t = -2.09 and -1.64 at u 2.5
-     v 0.5). Probably two overlapping curves with different mappings (a
-     duplicate, or the back side), and pieces of one are taken for the
-     other. Assign each piece to the curve it fits best, or reject pieces
-     that conflict with the others.
+   approximate_curves with conflicting pieces left out): 18 of the 42 now
+   get past the triangulation in the bsp step without the script's repairs.
+   13 compile: Les_Ouillers, Dawnville-StationN, grasovka, mp_baupte_n1,
+   mp_methlab, mp_uo_Ghost_Park, mp_uo_mine216, mp_zonnendorf,
+   peds_parkour, ubp_headquarters_1944, ubp_hq_sd, viaduct, z_dcoy_office.
+   River_2_sd, River_3_sd, User-Vitebsk reach MAX_MAP_LIGHTING, the marsh
+   maps MAX_WINDINGS_PER_CELL; the script retries both. Left to do:
+   - druckkammernfinal: curve 550, metal@blackbeam1b, a bent 9x11 beam
+     about 3 units thick (-313 -1469 164 to -196 -1466 267). Almost none of
+     its draw pieces lie within 1 unit of the collision curve, so it is not
+     fitted at all. Compare the drawn beam with the collision control points
+     (another drawn curve? a different subdivision?).
+   - mp_deadly_arena: "code bug" on brick@damaged_winterp2 terrain, not a
+     curve: a strip at y 121.75, z 61.25-61.5, x 1487-1536 (0.25 high).
+     Probably terrain rounded next to a brush edge (snap_to_brush_corners
+     only moves vertices onto brush corners, not onto edges).
    - Diagnose the other reasons per map: counters for "component larger
      than the curve's bounds", "vertex not on the curve", "piece fit fails",
      "range check" (added and removed again during debugging; the counts
