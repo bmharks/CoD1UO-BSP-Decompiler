@@ -427,6 +427,9 @@ The test script also:
 - accepts a failed vis when the original BSP has no vis data either (lump 28
   empty or one cluster: released leaking or not vised), since the map then
   behaves the same in game;
+- compiles again with q3map's 1024 unit block grid (without -blocksize 0)
+  when vis stops with "Leaf with too many portals" or "Leaf with too many
+  faces"; the result then says "vis (block grid)". See to do item 1;
 - compiles maps with dots in the name under a dot-free name;
 - extracts archives that store a folder as a file ("maps" next to
   "maps/mp/x.bsp").
@@ -484,25 +487,20 @@ q3map logs (<map>/bsp_16*.log, vis.log). Work on one map, fix the decompiler,
 check that map and a few that pass (mp_harbor, bastogne, In_the_Trenches,
 mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
 
-1. vis: "Leaf with too many portals" (56) and "Leaf with too many faces" (8)
-   Maps (portals): Algiers_Final_v2, colombia, Big_House, LS_Darkness,
-   NEV_CodeRed, No_escape, RATS, SnowDay, ... (grep failed.log).
-   Maps (faces): Wrong_Turn, gsc_pillars, gsc_pillars2, mp_african_onslaught,
-   mp_telemark, mp_uo_telemark, mp_DW_CLANS_DEUTSCHER_FLUGHAFEN_UO,
-   residenz_zu_wuerzburg.
-   The bsp step passes; vis stops. The originals have vis (otherwise the
-   script accepts "no vis, like the original"), so our map has more, smaller
-   leaves than the original compile. Not investigated. Leads:
-   - compare the leaf / portal counts of the recompiled BSP with the original
-     (lumps of the BSP; q3map's bsp log prints portal and leaf counts);
-   - brushes or patches written as structural that were detail in the
-     original (contents flags of brush sides and patch headers; CONTENTS_DETAIL
-     0x8000000), e.g. the terrain grids from the patch collision lump now
-     written with material_contents() of the material;
-   - whether these maps compile with map_portals = 1 (cell portals) or with
-     vis -fast only.
-   vis is run with -fast by the test script; check whether the limit is hit
-   in the portal flow or while loading.
+1. vis: "Leaf with too many portals" (60) and "Leaf with too many faces" (8)
+   FIXED in the test script (not the decompiler). Cause, on Algiers_Final_v2:
+   the map's ground is terrain, which does not seal for the BSP; the walls
+   end at z -257 and the sky brush is at -282, so the space under the
+   terrain is one leaf the size of the whole map. Its top borders every leaf
+   above it: 133 portals, over vis's limit of 128 (the .prt file lists the
+   portals per cluster). The original has no such leaf: it was compiled with
+   q3map's 1024 unit block grid, which cuts the world into columns first
+   (its tree starts with x 0, x 1024, y 0, x 2048, ...); we compile with
+   -blocksize 0 (see "Use -blocksize 0" below). The script now compiles
+   again with the grid when vis stops this way. Tested on Algiers_Final_v2,
+   Wrong_Turn (faces), colombia, catacomb, insanity, mp_maze,
+   mp_uo_telemark, z_cogs_of_war: all 8 compile. The rest need a
+   --retry-failed run.
 
 2. Leaks: "******* leaked *******" in the bsp log, then vis fails with
    "LoadPortals: couldn't read ....prt" (no portal file is written for a
@@ -781,6 +779,11 @@ Other things worth knowing
   (MAX_MAP_VISIBILITY: tankdrivecountry, powcamp, mp_chateau) or a cell gets
   too many windings (MAX_WINDINGS_PER_CELL). A worldspawn key does not work.
   One map (dawnville) fails only with it; see the test results.
+  Nearly all originals, stock and custom, were compiled with the block grid
+  (the top of their BSP tree splits at multiples of 1024), so the original
+  does not tell which to use. Without the grid one leaf can border too many
+  others, and vis stops with "Leaf with too many portals / faces": the test
+  script then compiles again with the grid.
 - CoD1 patch collision lumps (BSP lumps 24-26, now read by the BSP library):
   lump 24 has 16 byte entries (material u16, flags u16, a u16, b u16,
   c u32, d u32). Flags 1 is terrain: a vertices from c in lump 25 (3 floats),
