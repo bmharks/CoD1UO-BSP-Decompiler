@@ -36,9 +36,15 @@ options:
   --jobs N           maps tested at once (default: half the physical CPU cores; more ran
                      out of memory with flare and other programs open)
   --limit N          test at most N maps in this run
-  --timeout M        minutes q3map may take for the bsp step and for the vis step of a map
-                     (default 10; most maps take seconds). A map that takes longer is
-                     stopped and logged as failed (TIMEOUT), with its files kept.
+  --timeout M        minutes q3map may take for the vis step of a map (default 10; most
+                     maps take seconds). A map that takes longer is stopped and logged as
+                     failed (TIMEOUT), with its files kept.
+  --bsp-timeout M    minutes for one q3map bsp attempt (default 6). Longer is q3map hung in
+                     its triangulation bug: the terrain is repaired and the map compiled
+                     again, up to 3 hangs (see test_custom_map.py).
+  --no-limits        for tricky maps (e.g. with --retry-failed): no bsp limit of its own (the
+                     bsp step gets --timeout too) and no limit on hangs. Raise --timeout with
+                     it, e.g. --timeout 60.
   --light            light the maps with flare (much slower; off by default, so the
                      recompiled maps have no lightmaps)
   --portals          rebuild cell portals (falls back to none per map, see test_custom_map.py)
@@ -262,6 +268,8 @@ def main():
     parser.add_argument('--jobs', type=int, default=max(1, physical_cores() // 2))
     parser.add_argument('--limit', type=int)
     parser.add_argument('--timeout', type=float, default=10, metavar='MINUTES')
+    parser.add_argument('--bsp-timeout', type=float, default=single.BSP_TIMEOUT, metavar='MINUTES')
+    parser.add_argument('--no-limits', action='store_true')
     parser.add_argument('--light', action='store_true')
     parser.add_argument('--portals', action='store_true')
     parser.add_argument('--retry-failed', action='store_true')
@@ -294,7 +302,8 @@ def main():
 
     # checks that stop everything (tools, paks, wine) before starting the workers
     single.prepare_wine()
-    options = single.default_options(no_light=not args.light, portals=args.portals, output=output, timeout=args.timeout * 60)
+    options = single.default_options(no_light=not args.light, portals=args.portals, output=output, timeout=args.timeout * 60,
+                                    bsp_timeout=args.bsp_timeout * 60, no_limits=args.no_limits)
 
     counts = {'passed': 0, 'failed': 0, 'skipped': 0}
     started = time.time()

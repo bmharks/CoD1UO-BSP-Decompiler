@@ -430,6 +430,13 @@ The test script also:
 - compiles again with q3map's 1024 unit block grid (without -blocksize 0)
   when vis stops with "Leaf with too many portals" or "Leaf with too many
   faces"; the result then says "vis (block grid)". See to do item 1;
+- gives one q3map bsp attempt 6 minutes (--bsp-timeout). Real bsp steps
+  take seconds (median 8 s, longest seen 311 s); a longer one is q3map hung
+  in the triangulation bug, which is stopped, repaired and compiled again.
+  After 3 hangs in one compile the map is given up ("q3map hung 3 times");
+  --no-limits lifts both limits for tricky maps (the bsp step then gets
+  --timeout, the vis limit). Before this, the bsp step had the 10 minute
+  vis limit and no cap: 181 hung steps, about 30 hours, in the batch logs;
 - compiles maps with dots in the name under a dot-free name;
 - extracts archives that store a folder as a file ("maps" next to
   "maps/mp/x.bsp").
