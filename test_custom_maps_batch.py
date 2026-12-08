@@ -33,8 +33,8 @@ in a log are not tested again (--retry-failed tests the failed ones again).
 options:
   --output DIR       where the recompiled .pk3 files go
   --results DIR      where the logs and failed/ go (default custom_test/batch)
-  --jobs N           maps tested at once (default: half the CPU threads, one per core);
-                     everything is CPU work
+  --jobs N           maps tested at once (default: half the physical CPU cores; more ran
+                     out of memory with flare and other programs open)
   --limit N          test at most N maps in this run
   --timeout M        minutes q3map may take for the bsp step and for the vis step of a map
                      (default 10; most maps take seconds). A map that takes longer is
@@ -235,6 +235,22 @@ def worker_test(f, pk3, name, options, keep, failed_dir):
     return f, name, 'passed', text
 
 
+def physical_cores():
+    """physical CPU cores (CPU threads / 2 when /proc/cpuinfo does not tell)"""
+    cores = set()
+    try:
+        physical = None
+        for line in open('/proc/cpuinfo'):
+            key, _, value = line.partition(':')
+            if key.strip() == 'physical id':
+                physical = value.strip()
+            elif key.strip() == 'core id':
+                cores.add((physical, value.strip()))
+    except OSError:
+        pass
+    return len(cores) or max(1, (os.cpu_count() or 2) // 2)
+
+
 def main():
     import concurrent.futures
     import multiprocessing
@@ -243,7 +259,7 @@ def main():
     parser.add_argument('folder', nargs='?', default=os.path.join(single.REPO, 'maps'))
     parser.add_argument('--output')
     parser.add_argument('--results', default=os.path.join(single.WORK, 'batch'))
-    parser.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    parser.add_argument('--jobs', type=int, default=max(1, physical_cores() // 2))
     parser.add_argument('--limit', type=int)
     parser.add_argument('--timeout', type=float, default=10, metavar='MINUTES')
     parser.add_argument('--light', action='store_true')

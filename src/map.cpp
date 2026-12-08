@@ -3812,8 +3812,11 @@ namespace
             unsigned int v[3];
         };
 
+        static const long long MAX_CELLS = 4096; // larger triangles are not put in the cells
+
         std::vector<DrawTriangle> draw_triangles;
         std::unordered_map<long long, std::vector<unsigned int> > cells;
+        std::vector<unsigned int> large; // draw triangles spanning more than MAX_CELLS cells
         const DrawVertex1 *draw_vertices;
 
         static long long cell(double value)
@@ -3833,10 +3836,21 @@ namespace
             const TriangleSoup *soups = bsp->array<TriangleSoup>(TRIANGLESOUPS);
             unsigned int vertex_count = bsp->size(DRAWVERTICES), triangle_count = bsp->size(DRAWINDICES);
 
+            // only the materials of the terrain collision patches
+            std::set<std::string> terrain_materials;
+            const PatchCollision *patches = bsp->array<PatchCollision>(PATCHCOLLISIONS);
+            for (unsigned int i = 0; i < bsp->size(PATCHCOLLISIONS); i++)
+            {
+                if (patches[i].flags == 1)
+                {
+                    terrain_materials.insert(material_name(bsp, patches[i].material_id));
+                }
+            }
+
             for (unsigned int s = 0; s < bsp->size(TRIANGLESOUPS); s++)
             {
                 const TriangleSoup &soup = soups[s];
-                if ((soup.triangle_length % 3) || (soup.triangle_offset % 3))
+                if ((soup.triangle_length % 3) || (soup.triangle_offset % 3) || !terrain_materials.count(material_name(bsp, soup.material_id)))
                 {
                     continue;
                 }
@@ -3868,9 +3882,17 @@ namespace
                     }
                     unsigned int id = draw_triangles.size();
                     draw_triangles.push_back(triangle);
-                    for (long long x = cell(std::min(a.x, std::min(b.x, c.x)) - MATCH); x <= cell(std::max(a.x, std::max(b.x, c.x)) + MATCH); x++)
-                        for (long long y = cell(std::min(a.y, std::min(b.y, c.y)) - MATCH); y <= cell(std::max(a.y, std::max(b.y, c.y)) + MATCH); y++)
-                            for (long long z = cell(std::min(a.z, std::min(b.z, c.z)) - MATCH); z <= cell(std::max(a.z, std::max(b.z, c.z)) + MATCH); z++)
+                    long long x0 = cell(std::min(a.x, std::min(b.x, c.x)) - MATCH), x1 = cell(std::max(a.x, std::max(b.x, c.x)) + MATCH);
+                    long long y0 = cell(std::min(a.y, std::min(b.y, c.y)) - MATCH), y1 = cell(std::max(a.y, std::max(b.y, c.y)) + MATCH);
+                    long long z0 = cell(std::min(a.z, std::min(b.z, c.z)) - MATCH), z1 = cell(std::max(a.z, std::max(b.z, c.z)) + MATCH);
+                    if ((x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > MAX_CELLS)
+                    {
+                        large.push_back(id); // e.g. a sky or a big slanted face: checked everywhere
+                        continue;
+                    }
+                    for (long long x = x0; x <= x1; x++)
+                        for (long long y = y0; y <= y1; y++)
+                            for (long long z = z0; z <= z1; z++)
                                 cells[BrushLookup::key(x, y, z)].push_back(id);
                 }
             }
@@ -3971,14 +3993,15 @@ namespace
         {
             int best = -1;
             double best_squared = MATCH * MATCH;
+            std::vector<unsigned int> candidates(large);
             std::unordered_map<long long, std::vector<unsigned int> >::const_iterator it = cells.find(BrushLookup::key(cell(point.x), cell(point.y), cell(point.z)));
-            if (it == cells.end())
+            if (it != cells.end())
             {
-                return -1;
+                candidates.insert(candidates.end(), it->second.begin(), it->second.end());
             }
-            for (size_t i = 0; i < it->second.size(); i++)
+            for (size_t i = 0; i < candidates.size(); i++)
             {
-                const DrawTriangle &triangle = draw_triangles[it->second[i]];
+                const DrawTriangle &triangle = draw_triangles[candidates[i]];
                 if (triangle.material_id != material_id && strcmp(material_name(bsp, triangle.material_id), material_name(bsp, material_id)))
                 {
                     continue;
@@ -3992,7 +4015,7 @@ namespace
                 if (squared <= best_squared)
                 {
                     best_squared = squared;
-                    best = it->second[i];
+                    best = candidates[i];
                 }
             }
             distance = sqrt(best_squared);
