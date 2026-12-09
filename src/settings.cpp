@@ -289,6 +289,13 @@ int initialise_settings(Settings &settings, const char *filename)
         }
         lua_pop(lua_state, 1);
 
+        lua_getglobal(lua_state, "seal_like_original");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.seal_like_original = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
         lua_getglobal(lua_state, "terrain_from_collision");
         if (lua_isnumber(lua_state, -1))
         {

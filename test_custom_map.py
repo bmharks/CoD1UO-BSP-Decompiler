@@ -300,7 +300,124 @@ def decompile(bsp, folder, portals, fixes=True):
         text = open(log, errors='replace').read().replace('\r', '\n')
         last = [l.strip() for l in text.split('\n') if l.strip() and '%' not in l][-1:]
         fail('decompiler failed (exit %s): %s' % (code, last[0] if last else 'no output'), 'decompile', folder)
+    strip_stray_entities(data, bsp)
     return data
+
+
+def read_lumps(data):
+    """CoD1 bsp bytes -> [(offset, length)] of its 33 lumps"""
+    return [struct.unpack_from('<II', data, 8 + 8 * i)[::-1] for i in range(33)]
+
+
+def stray_entity_test(bsp):
+    """a function telling whether a point is in the original's solid or outside space (cluster -1)
+    with no brush there: an entity there makes the recompiled map leak (the original compile did
+    not see it: added to the bsp afterwards). None when the original has no tree."""
+    data = open(bsp, 'rb').read()
+    lumps = read_lumps(data)
+
+    def records(lump, fmt):
+        offset, length = lumps[lump]
+        size = struct.calcsize(fmt)
+        return [struct.unpack_from(fmt, data, offset + k * size) for k in range(length // size)]
+    planes, nodes, leaves = records(2, '<4f'), records(20, '<9i'), records(21, '<9i')
+    sides, brushes = records(3, '<fI'), records(4, '<HH')
+    if not nodes or not leaves or not planes:
+        return None
+    first, total = [], 0
+    for b in brushes:
+        first.append(total)
+        total += b[0]
+
+    def in_brush(p):
+        for b, (count, _) in enumerate(brushes):
+            f = first[b]
+            if count < 6 or f + count > len(sides):
+                continue
+            bounds = [sides[f + k][0] for k in range(6)]  # -x +x -y +y -z +z: mins and maxs
+            if not all(bounds[2 * a] - 0.1 <= p[a] <= bounds[2 * a + 1] + 0.1 for a in range(3)):
+                continue
+            inside = True
+            for k in range(6, count):
+                plane = struct.unpack_from('<I', struct.pack('<f', sides[f + k][0]))[0]
+                if plane < len(planes):
+                    a, b2, c, d = planes[plane]
+                    if a * p[0] + b2 * p[1] + c * p[2] - d > 0.1:
+                        inside = False
+                        break
+            if inside:
+                return True
+        return False
+
+    def stray(p):
+        n = 0
+        for _ in range(4096):
+            if n < 0:
+                break
+            if n >= len(nodes) or nodes[n][0] >= len(planes):
+                return False
+            a, b, c, d = planes[nodes[n][0]]
+            n = nodes[n][1] if a * p[0] + b * p[1] + c * p[2] - d >= 0 else nodes[n][2]
+        leaf = -n - 1
+        return 0 <= leaf < len(leaves) and leaves[leaf][0] < 0 and not in_brush(p)
+    return stray
+
+
+def strip_stray_entities(map_path, bsp):
+    """Moves the point entities that sit in the original's solid or outside space (stray_entity_test)
+    from the .map to <map>.strays: q3map would find the map leaking from them (and write no portal
+    file for vis). compile_map puts them back into the compiled bsp. Only for originals with vis:
+    those were compiled sealed, so such entities were added afterwards."""
+    strays_path = map_path + '.strays'
+    if os.path.exists(strays_path):
+        os.remove(strays_path)
+    if not bsp_has_vis(bsp):
+        return 0
+    stray = stray_entity_test(bsp)
+    if not stray:
+        return 0
+    text = open(map_path, encoding='latin-1').read()
+    kept, moved = [], []
+    # the decompiler writes "// entity N\n{\n...\n}\n"; point entities have no braces inside
+    parts = re.split(r'(?m)^(?=// entity \d+\n)', text)
+    for part in parts:
+        m = re.match(r'// entity \d+\n\{\n((?:"[^"\n]*" "[^"\n]*"\n)*)\}\n?$', part)
+        origin = re.search(r'(?m)^"origin" "(\S+) (\S+) (\S+)"$', m.group(1)) if m else None
+        if origin and '"classname" "worldspawn"' not in m.group(1):
+            try:
+                p = [float(v) for v in origin.groups()]
+            except ValueError:
+                p = None
+            if p and stray(p):
+                moved.append('{\n' + m.group(1) + '}\n')
+                continue
+        kept.append(part)
+    if moved:
+        open(map_path, 'w', encoding='latin-1').write(''.join(kept))
+        open(strays_path, 'w', encoding='latin-1').write(''.join(moved))
+    return len(moved)
+
+
+def insert_entities(bsp, entities):
+    """appends entity blocks to the entity lump (29) of a compiled CoD1 bsp; the lumps keep their
+    order in the file, the ones after it move"""
+    data = open(bsp, 'rb').read()
+    lumps = read_lumps(data)
+    offset, length = lumps[29]
+    text = data[offset:offset + length].rstrip(b'\0')
+    if text and not text.endswith(b'\n'):
+        text += b'\n'
+    new_entities = text + entities.encode('latin-1') + b'\0'
+    header = bytearray(data[:8 + 8 * 33])
+    body = bytearray()
+    start = len(header)
+    for i in sorted(range(33), key=lambda i: (lumps[i][0], i)):
+        chunk = new_entities if i == 29 else data[lumps[i][0]:lumps[i][0] + lumps[i][1]]
+        while (start + len(body)) % 4:
+            body += b'\0'
+        struct.pack_into('<II', header, 8 + 8 * i, len(chunk), start + len(body))
+        body += chunk
+    open(bsp, 'wb').write(bytes(header) + bytes(body))
 
 
 def q3map_reason(log):
@@ -1046,7 +1163,13 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
             light = 'lit (flare)'
         else:
             light = 'flare failed, see logs'
-    return {'bsp': bsp, 'log': built, 'dropped': dropped, 'light': light, 'vis': vis, 'repaired': repaired, 'lifted': lifted, 'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
+    # the entities strip_stray_entities kept from q3map go into the finished bsp
+    strays = 0
+    if os.path.exists(map_file + '.strays'):
+        entities = open(map_file + '.strays', encoding='latin-1').read()
+        insert_entities(bsp, entities)
+        strays = entities.count('{\n')
+    return {'strays': strays, 'bsp': bsp,'log': built, 'dropped': dropped, 'light': light, 'vis': vis, 'repaired': repaired, 'lifted': lifted, 'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
 
 
 def game_index():
@@ -1246,7 +1369,8 @@ def test_pk3(custom, options, quiet=False, wine=True):
                            (', %d terrain vertices lifted about %g units for q3map' % (result['lifted'], LIFT) if result['lifted'] else '') +
                            (', %d brush faces moved %g units off the faces they cut, for q3map' % (result['sky_moved'], SKY_GAP) if result.get('sky_moved') else '') +
                            (', %d terrain quads of thin strips (under %g units) removed for q3map' % (result['strip_removed'], STRIP_WIDTH) if result.get('strip_removed') else '') +
-                           (', %d flat curve patches moved %g units forward for q3map' % (result['curves_moved'], LIFT) if result.get('curves_moved') else '')))
+                           (', %d flat curve patches moved %g units forward for q3map' % (result['curves_moved'], LIFT) if result.get('curves_moved') else '') +
+                           (', %d entities outside the sealed map kept from q3map and put back into the bsp' % result['strays'] if result.get('strays') else '')))
     finally:
         for link in glob.glob(os.path.join(GAME, 'uo', 'zz[yz]_*.pk3')):
             if os.path.islink(link):

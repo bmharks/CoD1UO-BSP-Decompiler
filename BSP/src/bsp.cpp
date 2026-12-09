@@ -139,6 +139,8 @@ namespace BSP
         lump_reference[24] = PATCHCOLLISIONS;
         lump_reference[25] = PATCHCOLLISIONVERTICES;
         lump_reference[26] = PATCHCOLLISIONINDICES;
+        lump_reference[20] = NODES;
+        lump_reference[21] = LEAVES;
         lump_reference[27] = MODELS;
         lump_reference[29] = ENTITIES;
 
@@ -162,6 +164,8 @@ namespace BSP
         //lumps[COLLISIONBORDERS] =   new Lump<CollisionBorder>;
         //lumps[COLLISIONPARTS] =     new Lump<CollisionPart>;
         //lumps[COLLISIONAABBS] =     new Lump<CollisionAABB>;*/
+        lumps[NODES] =              new Lump<Node>;
+        lumps[LEAVES] =             new Lump<Leaf>;
         lumps[CULLGROUPS] =             new Lump<Cullgroup>;
         lumps[CULLGROUPINDICES] =       new Lump<CullgroupIndex>;
         lumps[PORTALVERTICES] =         new Lump<PortalVertex>;

@@ -459,6 +459,8 @@ caulk_hidden_faces, drop_sliver_faces, terrain_from_collision,
 approximate_curves in settings.lua) are on by default. When a map still
 fails, the test script decompiles it again with all of them off and
 compiles that; the result then says "ONLY WITHOUT THE DECOMPILER FIXES".
+seal_like_original (caulk brushes where the original was sealed without a
+brush) stays on in that second run: without it those maps leak.
 
 Two more repairs, for problem polygons the vertex lift cannot reach:
 - Fan tips: the points are often in the middle of long edges, far from any
@@ -599,15 +601,54 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
    REV_Infiltration_UO, mp_javhouse1.0, rev_infiltrateb4, vaddhe_b,
    mp_wreckb1, Infiltration, mp_Biggerbrecourt. They leaked in earlier runs
    too (not caused by the latest fixes).
-   q3map writes a .lin leak line next to the .bsp (maps/test/<name>.lin in
-   the job's game folder; keep it): its points lead from the entity outside
-   to the hole. Leads: a sealing brush missing or dropped (brush with < 6
-   sides, "skipped" in the decompile log), sliver faces dropped by
-   drop_sliver_faces, a common/trigger or other tool side written as caulk
-   (brush_side_texture), or a gap from rounded brush points. If the original
-   has no vis (lump 28 empty or 1 cluster), the script should also accept
-   these as "no vis, like the original": check whether it does when the
-   failure is LoadPortals rather than a vis error.
+   FIXED (2026-12-09) for all 11 of the batch's LoadPortals maps (WIA_Vehicles
+   not retested). Three causes, found by following the .lin leak line and
+   looking each point up in the original's BSP tree (cluster -1 = solid or
+   outside):
+   a. q3map takes a brush's contents from its FIRST side. The original's first
+      side has the brush's own material (usually caulk); when the decompiler
+      dropped it as a redundant bound, another side came first, e.g.
+      common/nodraw, whose UO shader is "surfaceparm trans": the brush became
+      translucent and stopped sealing. Each brush now starts with a side of
+      its own material, or else (structural brushes) a caulk side
+      (src/map.cpp, before the side loop of map_brushes). Fixed vaddhe_b,
+      REV_Infiltration_UO, rev_infiltrateb4, Infiltration.
+   b. This q3map never seals with terrain (tested on a box whose floor is a
+      patchTerrainDef3: leaks with contents 0, 1 or 4; a brush floor seals),
+      but the original compiles of some maps did: bleicherode_beta's ground
+      is one 8000 x 5000 terrain quad with no brush below. mp_wreckb1 has
+      an 8 unit gap in its floor brushes covered only by a drawn face. The
+      decompiler now loads the BSP tree (lumps 20 and 21, BSP/src/bsp.cpp)
+      and writes a caulk prism behind each world triangle that has open space
+      in front and, in the original tree, solid or outside space behind with
+      no brush in it (write_sealing_brushes; setting seal_like_original).
+      The triangle, moved 0.25 units off the surface (less than the 1 unit
+      beams some maps are walled with) and kept 0.5 units inside its edges
+      (a corner moved off a slanted face reaches past the brush behind it),
+      less the brushes there, is tested piece by piece (a gap can be a few
+      units wide). Only space that reaches past the world's bounds along an
+      axis counts: pockets the original filled because no entity reached
+      them (inside pipes, under terrain mounds) get no brush. Each prism is
+      grown 1 unit past the triangle's edges, so neighbouring prisms overlap
+      (mp_wreckb1 leaked through the 0.6 unit tip of a triangle between two
+      sealed ones). Over 1024 pieces a triangle is given up (mp_chateau and
+      mp_rocket ran out of memory before that limit).
+      bleicherode_beta 2 brushes, mp_wreckb1 3, vaddhe_b 9. All 27 stock MP
+      maps (CoD1 and UO): 0, so their output does not change.
+   c. Entities in the original's solid or outside space: the mapper added
+      them to the BSP after compiling (Levante's satchel charge is 900 units
+      outside the world; brawl_ctf has two spawns in the void under the
+      map). The test script now moves such point entities out of the .map
+      before q3map (strip_stray_entities, <map>.strays next to it, only when
+      the original has vis) and writes them into the compiled bsp's entity
+      lump afterwards (insert_entities). Fixed Levante, Levante_2,
+      mp_Biggerbrecourt, brawl_ctf. mp_javhouse1.0 compiles after a and b.
+   Regression maps (bastogne, In_the_Trenches, mp_uo_roomservice,
+   mp_bastogne_b3) still compile; stock mp_harbor with its sealing brushes
+   compiles and vises.
+   If the original has no vis (lump 28 empty or 1 cluster), the script should
+   also accept these as "no vis, like the original": check whether it does
+   when the failure is LoadPortals rather than a vis error.
 
 4. Small ones
    a. FIXED (2026-12-09). mp_st_come_dumont: two key/value pairs joined on

@@ -5777,6 +5777,325 @@ namespace
         return result;
     }
 
+    ////////////////////////////////////////////////////////////////
+    // Sealing brushes (CoD1)
+    ////////////////////////////////////////////////////////////////
+
+    // The cluster of the leaf holding a point in the original BSP tree (-1: solid or outside).
+    // Lump problems answer 0 (open), which never asks for a sealing brush.
+    struct OriginalTree
+    {
+        const Node *nodes;
+        const Leaf *leaves;
+        const Plane *planes;
+        unsigned int node_count, leaf_count, plane_count;
+
+        explicit OriginalTree(BSP_Handle *bsp) :
+            nodes(bsp->array<Node>(NODES)), leaves(bsp->array<Leaf>(LEAVES)), planes(bsp->array<Plane>(PLANES)),
+            node_count(bsp->size(NODES)), leaf_count(bsp->size(LEAVES)), plane_count(bsp->size(PLANES))
+        {
+        }
+
+        int cluster(const Position &p) const
+        {
+            int n = 0;
+            for (unsigned int depth = 0; n >= 0; depth++)
+            {
+                if ((unsigned int) n >= node_count || depth > 4096 || (unsigned int) nodes[n].unknown[0] >= plane_count)
+                {
+                    return 0;
+                }
+                const Plane &plane = planes[nodes[n].unknown[0]];
+                double d = plane.normal[0] * p.x + plane.normal[1] * p.y + plane.normal[2] * p.z - plane.distance;
+                n = d >= 0.0 ? nodes[n].unknown[1] : nodes[n].unknown[2];
+            }
+            unsigned int leaf = (unsigned int) (-(n + 1));
+            return leaf < leaf_count ? leaves[leaf].unknown[0] : 0;
+        }
+    };
+
+    // writes one face of a brush through a, b, c, turned so its normal points away from inside
+    void write_sealing_face(FILE *output, Position a, const Position &b, Position c, const Position &inside, const Settings &settings)
+    {
+        if (dot(cross(a - b, c - b), inside - b) > 0.0)
+        {
+            std::swap(a, c);
+        }
+        write_brush(output, a, b, c, "textures/common/caulk", settings, 1);
+    }
+
+    // Whether the solid or outside space at a point of the original tree reaches past the world's
+    // bounds (straight along one of the axes) without passing an open leaf or a brush: then a
+    // surface in front of it sealed the map. Pockets the original filled because no entity could
+    // reach them (inside pipes, under terrain mounds) end at a brush or an open leaf.
+    bool reaches_outside(const OriginalTree &tree, const std::vector<SolidBrush> &solids, const Position &start, const Position &world_mins, const Position &world_maxs)
+    {
+        const double STEP = 4.0, MARGIN = 16.0;
+        for (int axis = 0; axis < 6; axis++)
+        {
+            Normal direction(axis == 0 ? 1.0 : axis == 1 ? -1.0 : 0.0, axis == 2 ? 1.0 : axis == 3 ? -1.0 : 0.0, axis == 4 ? 1.0 : axis == 5 ? -1.0 : 0.0);
+            double limit = axis == 0 ? world_maxs.x - start.x : axis == 1 ? start.x - world_mins.x :
+                           axis == 2 ? world_maxs.y - start.y : axis == 3 ? start.y - world_mins.y :
+                           axis == 4 ? world_maxs.z - start.z : start.z - world_mins.z;
+            limit = std::max(0.0, limit) + MARGIN;
+            Position end = start + direction * limit;
+            std::vector<const SolidBrush *> near;
+            for (size_t b = 0; b < solids.size(); b++)
+            {
+                if (solids[b].mins.x <= std::max(start.x, end.x) && solids[b].maxs.x >= std::min(start.x, end.x) &&
+                    solids[b].mins.y <= std::max(start.y, end.y) && solids[b].maxs.y >= std::min(start.y, end.y) &&
+                    solids[b].mins.z <= std::max(start.z, end.z) && solids[b].maxs.z >= std::min(start.z, end.z))
+                {
+                    near.push_back(&solids[b]);
+                }
+            }
+            bool blocked = false;
+            for (double d = 0.0; d <= limit && !blocked; d += STEP)
+            {
+                Position p = start + direction * d;
+                blocked = tree.cluster(p) >= 0;
+                for (size_t n = 0; n < near.size() && !blocked; n++)
+                {
+                    blocked = near[n]->contains(p);
+                }
+            }
+            if (!blocked)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The original compile may seal the map with surfaces that have no brush behind them in the
+    // brush lump: terrain (which this q3map never seals with) and faces of brushes the brush lump
+    // does not hold. Without them the recompiled map leaks. Where a world triangle has open space
+    // (a cluster) on one side and, in the original tree, solid or outside space on the other that
+    // no solid brush fills, a caulk prism is put behind the triangle: extruded straight down (or
+    // up) for floors and ceilings, so neighbouring prisms share their side planes, else along the
+    // triangle's normal.
+    unsigned int write_sealing_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const std::vector<SolidBrush> &solids, unsigned int &brush_i)
+    {
+        if (!bsp->size(NODES) || !bsp->size(LEAVES) || !bsp->size(PLANES) || !bsp->size(DRAWVERTICES) || !bsp->size(DRAWINDICES))
+        {
+            return 0;
+        }
+        const OriginalTree tree(bsp);
+        const DrawVertex1 *vertices = bsp->array<DrawVertex1>(DRAWVERTICES);
+        const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
+        const TriangleSoup *soups = bsp->array<TriangleSoup>(TRIANGLESOUPS);
+        unsigned int vertex_count = bsp->size(DRAWVERTICES);
+        unsigned int triangle_count = bsp->size(DRAWINDICES);
+        const double OFFSET = 0.25, INSET = 0.5, MIN_PIECE = 1.0, EXPAND = 1.0, MAX_SPIKE = 4.0; // OFFSET: less than the thinnest brushes (1 unit beams); MIN_PIECE: square units
+        const size_t MAX_PIECES = 1024;
+        const double DEPTHS[] = { 16.0, 8.0, 4.0, 2.0, 1.0 };
+
+        const Position world_mins(model.position[0][0], model.position[0][1], model.position[0][2]);
+        const Position world_maxs(model.position[1][0], model.position[1][1], model.position[1][2]);
+        unsigned int written = 0;
+        for (unsigned int s = model.trianglesoups_offset; s < model.trianglesoups_offset + model.trianglesoups_size && s < bsp->size(TRIANGLESOUPS); s++)
+        {
+            const TriangleSoup &soup = soups[s];
+            if ((soup.triangle_length % 3) || (soup.triangle_offset % 3))
+            {
+                continue;
+            }
+            for (unsigned int i = 0; i < soup.triangle_length / 3; i++)
+            {
+                unsigned int t = (soup.triangle_offset / 3) + i;
+                if (t >= triangle_count)
+                {
+                    break;
+                }
+                Position p[3];
+                bool valid = true;
+                for (int v = 0; v < 3 && valid; v++)
+                {
+                    unsigned int index = soup.vertex_offset + indices[t].vertex[v];
+                    valid = index < vertex_count;
+                    if (valid)
+                    {
+                        p[v] = vertex_position(vertices[index]);
+                    }
+                }
+                Normal normal = valid ? cross(p[1] - p[0], p[2] - p[0]) : Normal(0, 0, 0);
+                if (!valid || normal.length() < 1e-3)
+                {
+                    continue;
+                }
+                normal = normal / normal.length();
+
+                // the solid brushes near the triangle
+                Position mins = p[0], maxs = p[0];
+                for (int v = 1; v < 3; v++)
+                {
+                    mins = Position(std::min(mins.x, p[v].x), std::min(mins.y, p[v].y), std::min(mins.z, p[v].z));
+                    maxs = Position(std::max(maxs.x, p[v].x), std::max(maxs.y, p[v].y), std::max(maxs.z, p[v].z));
+                }
+                std::vector<const SolidBrush *> near;
+                for (size_t b = 0; b < solids.size(); b++)
+                {
+                    if (solids[b].mins.x <= maxs.x + 2.0 && solids[b].maxs.x >= mins.x - 2.0 &&
+                        solids[b].mins.y <= maxs.y + 2.0 && solids[b].maxs.y >= mins.y - 2.0 &&
+                        solids[b].mins.z <= maxs.z + 2.0 && solids[b].maxs.z >= mins.z - 2.0)
+                    {
+                        near.push_back(&solids[b]);
+                    }
+                }
+
+                // the triangle, moved just behind either side, less what the brushes there fill;
+                // the pieces left decide (a gap between brushes may be only a few units wide)
+                int side = 0; // +1: open in front of the normal, -1: open behind it
+                for (int sign = 1; sign >= -1 && !side; sign -= 2)
+                {
+                    Winding start;
+                    for (int v = 0; v < 3; v++)
+                    {
+                        start.push_back(p[v] - normal * (OFFSET * sign));
+                    }
+                    // kept INSET inside its edges: moved off a slanted face, a corner would reach past
+                    // the bounds of the brush behind it
+                    Position middle = (start[0] + start[1] + start[2]) / 3.0;
+                    for (int e = 0; e < 3 && start.size() >= 3; e++)
+                    {
+                        Normal out = cross(p[(e + 1) % 3] - p[e], normal);
+                        out = out / out.length();
+                        double distance = dot(out, p[e] - normal * (OFFSET * sign));
+                        if (dot(out, middle) > distance)
+                        {
+                            out = out * -1.0;
+                            distance = -distance;
+                        }
+                        start = clip_winding(start, out, distance - INSET, false);
+                    }
+                    if (start.size() < 3)
+                    {
+                        continue;
+                    }
+                    std::vector<Winding> pieces(1, start);
+                    for (size_t n = 0; n < near.size() && !pieces.empty(); n++)
+                    {
+                        std::vector<Winding> left;
+                        for (size_t w = 0; w < pieces.size(); w++)
+                        {
+                            Winding rest = pieces[w];
+                            for (size_t k = 0; k < near[n]->planes.size() && rest.size() >= 3; k++)
+                            {
+                                Winding outside = clip_winding(rest, near[n]->planes[k].normal, near[n]->planes[k].distance, true);
+                                if (outside.size() >= 3 && winding_area(outside, normal) > MIN_PIECE)
+                                {
+                                    left.push_back(outside);
+                                }
+                                rest = clip_winding(rest, near[n]->planes[k].normal, near[n]->planes[k].distance, false);
+                            }
+                        }
+                        pieces.swap(left);
+                        if (pieces.size() > MAX_PIECES)
+                        {
+                            pieces.clear(); // too fragmented to tell (and to keep): no sealing brush
+                        }
+                    }
+                    for (size_t w = 0; w < pieces.size() && !side; w++)
+                    {
+                        Position center(0, 0, 0);
+                        for (size_t v = 0; v < pieces[w].size(); v++)
+                        {
+                            center += pieces[w][v];
+                        }
+                        center = center / (double) pieces[w].size();
+                        for (size_t v = 0; v <= pieces[w].size() && !side; v++)
+                        {
+                            Position q = v == 0 ? center : center + (pieces[w][v - 1] - center) * 0.75;
+                            if (tree.cluster(q) < 0 && tree.cluster(q + normal * (2.0 * OFFSET * sign)) >= 0 &&
+                                reaches_outside(tree, solids, q, world_mins, world_maxs))
+                            {
+                                side = sign;
+                            }
+                        }
+                    }
+                }
+                if (!side)
+                {
+                    continue;
+                }
+
+                // the prism: the triangle on the open side, grown by EXPAND in its plane so the prisms
+                // of neighbouring triangles overlap (the tip of a triangle between two sealed ones
+                // can be the only gap left), extruded into the solid side
+                {
+                    Position grown[3];
+                    Position middle = (p[0] + p[1] + p[2]) / 3.0;
+                    Normal out[3];
+                    for (int e = 0; e < 3; e++)
+                    {
+                        out[e] = cross(p[(e + 1) % 3] - p[e], normal);
+                        out[e] = out[e] / out[e].length();
+                        if (dot(out[e], middle - p[e]) > 0.0)
+                        {
+                            out[e] = out[e] * -1.0;
+                        }
+                    }
+                    for (int v = 0; v < 3; v++)
+                    {
+                        const Normal &a = out[(v + 2) % 3], &b = out[v]; // the edges ending and starting at v
+                        double scale = EXPAND / std::max(1.0 + dot(a, b), 1e-6);
+                        Normal move = (a + b) * scale;
+                        if (move.length() > MAX_SPIKE)
+                        {
+                            move = move * (MAX_SPIKE / move.length());
+                        }
+                        grown[v] = p[v] + move;
+                    }
+                    for (int v = 0; v < 3; v++)
+                    {
+                        p[v] = grown[v];
+                    }
+                }
+                Normal open = normal * (double) side;
+                bool vertical = fabs(open.z) >= 0.5;
+                Normal extrude = vertical ? Normal(0.0, 0.0, open.z > 0.0 ? -1.0 : 1.0) : open * -1.0;
+                Position center = (p[0] + p[1] + p[2]) / 3.0;
+                double depth = DEPTHS[sizeof(DEPTHS) / sizeof(DEPTHS[0]) - 1];
+                for (size_t d = 0; d < sizeof(DEPTHS) / sizeof(DEPTHS[0]); d++)
+                {
+                    if (tree.cluster(center - open * (OFFSET * 0.5) + extrude * DEPTHS[d]) < 0)
+                    {
+                        depth = DEPTHS[d];
+                        break;
+                    }
+                }
+                Position bottom[3];
+                if (vertical)
+                {
+                    double z = extrude.z < 0.0 ? std::min(p[0].z, std::min(p[1].z, p[2].z)) - depth : std::max(p[0].z, std::max(p[1].z, p[2].z)) + depth;
+                    for (int v = 0; v < 3; v++)
+                    {
+                        bottom[v] = Position(p[v].x, p[v].y, floor(z + 0.5));
+                    }
+                }
+                else
+                {
+                    for (int v = 0; v < 3; v++)
+                    {
+                        bottom[v] = p[v] + extrude * depth;
+                    }
+                }
+                Position inside = (p[0] + p[1] + p[2] + bottom[0] + bottom[1] + bottom[2]) / 6.0;
+
+                fprintf(output, "// brush %u\n{\n", brush_i++);
+                write_sealing_face(output, p[0], p[1], p[2], inside, settings);
+                write_sealing_face(output, bottom[0], bottom[1], bottom[2], inside, settings);
+                for (int v = 0; v < 3; v++)
+                {
+                    write_sealing_face(output, p[v], p[(v + 1) % 3], bottom[v], inside, settings);
+                }
+                fprintf(output, "}\n");
+                written++;
+            }
+        }
+        return written;
+    }
+
     unsigned int write_portal_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, const std::vector<SolidBrush> &structural, unsigned int &brush_i)
     {
         if (!bsp->exists(PORTALS) || !bsp->exists(PORTALVERTICES) || !bsp->size(PORTALS))
@@ -6096,6 +6415,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         cullgroup_count = bsp->exists(CULLGROUPS) ? bsp->size(CULLGROUPS) : 0;
     }
     unsigned int occluders_written = 0;
+    unsigned int sealing_written = 0;
 
     for (unsigned int m = 0; m < model_count; m++)
     {
@@ -6131,6 +6451,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         unsigned int brush_i = 0;
         BrushLookup lookup;
         std::vector<SolidBrush> structural; // for fitting the portal brushes into the walls
+        std::vector<SolidBrush> solids;     // all world brushes, for the sealing brushes
         FaceTextureLookup face_textures;
         if (!texture_sizes.empty())
         {
@@ -6181,6 +6502,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                 if (m == 0 && is_structural(material_contents(bsp, bsp->array<Brush>(BRUSHES)[b].material_id)))
                 {
                     structural.push_back(SolidBrush(planes));
+                }
+                if (m == 0)
+                {
+                    solids.push_back(SolidBrush(planes)); // any brush: clip brushes fill pipes and the like
                 }
                 brush_total++;
 
@@ -6307,6 +6632,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
             // the cell portals (world only)
             if (m == 0 && settings.map_version == 1)
             {
+                if (settings.seal_like_original && have_brushes && settings.map_brushes)
+                {
+                    sealing_written = write_sealing_brushes(bsp, output, settings, model, solids, brush_i);
+                }
                 if (settings.map_portals)
                 {
                     portals_written = write_portal_brushes(bsp, output, settings, structural, brush_i);
@@ -6397,6 +6726,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     printf("100.0%%\n");
 
     printf("    %u brushes written, %u skipped, %u bevel / degenerate sides removed\n", brush_total - brush_failed, brush_failed, side_dropped);
+    if (sealing_written)
+    {
+        printf("    %u sealing brushes written (behind surfaces that sealed the original without a brush)\n", sealing_written);
+    }
     if (portals_written)
     {
         printf("    %u portal brushes written\n", portals_written);

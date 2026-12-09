@@ -33,6 +33,9 @@ map_portals = 0			-- CoD1: 1 rebuilds the cell portal brushes (common/portal), s
 drop_sliver_faces = 1	-- 1 drops brush faces thinner than 0.1 units when the brush grows by at most
 						-- 0.5 units without them (q3map gets a line from their rounded points)
 
+seal_like_original = 1	-- CoD1: 1 puts caulk brushes behind surfaces that sealed the original map without a
+						-- brush (terrain, faces of brushes the BSP does not keep); without them it leaks
+
 terrain_from_collision = 1	-- CoD1: 1 writes the colliding terrain as the original grids, stored exactly in the
 						-- patch collision lump (the drawn terrain is simplified, it gives many small patches)
 
