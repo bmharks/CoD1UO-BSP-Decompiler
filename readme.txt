@@ -113,9 +113,11 @@ Several problems in the generated .map, each one fatal for q3map:
   "straight" are tested with a tolerance (0.2 units to the plane, 0.3 units to
   a border line).
 
-- Sliver triangles (thinner than 0.1 units) also make q3map's merged polygons
+- Sliver triangles (thinner than 0.3 units) also make q3map's merged polygons
   fail to triangulate. They are not written; q3map closes the T-junctions they
-  leave.
+  leave. The T-junction removal does not make new ones either: collapsing the
+  vertices along one edge of a long thin strip (tankers_field's 0.75 unit roof
+  fascia) would leave long triangles a fraction of a unit thin.
 
 - Where terrain meets a brush, the rounded draw vertices lie up to about 0.3
   units off the brush's corners. q3map then finds slivers between the two
@@ -133,6 +135,40 @@ Several problems in the generated .map, each one fatal for q3map:
   (Alpenrod_2_UO, La_Breche_ru, Les_Ouillers). Such a face is dropped when
   the brush grows by at most 0.5 units without it (drop_sliver_faces in
   settings.lua, brush_faces in src/map.cpp).
+
+- Rounded draw vertices can make several copies of one source point, up to
+  0.5 units apart, with thin triangles between them (Big_House: a fan hub at
+  -3933.5 -1024 and copies at -3934 / -3933.5 -1034). Terrain vertices of a
+  surface closer than 0.5 units are now welded onto the "roundest" one
+  (whole units first, so neighbouring surfaces pick the same point): an edge
+  collapse, the slivers disappear (weld_terrain in settings.lua,
+  weld_close_vertices in src/map.cpp).
+
+- Brush plane points were snapped to whole units when the plane's normal
+  stayed within 0.99999 (0.26 degrees). On long thin faces that moves the far
+  end by up to 0.45 units and leaves tiny edges where faces meet (a slanted
+  plank in Harbor_extra had a 0.034 unit edge). A point is now snapped only
+  if every corner of the face stays within 0.01 of the snapped plane
+  (plane_points).
+
+- Sloped planes are written with the same three points for every brush on
+  them (reversed on the other side of a seam), so q3map derives exactly the
+  same plane on both sides (shared_plane_points, plane_points).
+
+- A draw triangle counts as part of a brush face if its points are within
+  0.25 units of the face plane and its normal within FACE_PARALLEL (0.9) of
+  the face's. It was 0.999: the normal of a thin draw triangle is tilted by
+  its rounded vertices (0.25 over 2.5 units is 6 degrees), so faces of thin
+  decal brushes were written a second time as terrain (Fort_War).
+
+- Brush faces the original compile did not draw (no draw triangle of their
+  material on them: hidden against other brushes, outside the map) are
+  written as common/caulk (caulk_hidden_faces in settings.lua,
+  DrawnFaceLookup in src/map.cpp). q3map would draw them, and their extra
+  surfaces (thin sides of sheets, long strips) are what its merged polygons
+  then fail on. Faces with a recovered texture alignment always count as
+  drawn. Checked on the regression maps: the drawn area per material of the
+  recompiled BSP is the same as without it (mp_harbor 438 faces caulked).
 
 - The entity lump of some custom maps has broken lines: a value with a
   newline in it, or a key without its opening quote (`angles" "0 1 0"`).
@@ -418,10 +454,52 @@ Converting the terrain to flat curves (patchDef5) does not help: q3map
 merges those too. The repair is done by the test script after a failure,
 not by the decompiler.
 
-The decompiler fixes for custom maps (snap_terrain, drop_sliver_faces,
-terrain_from_collision in settings.lua) are on by default. When a map still
+The decompiler fixes for custom maps (snap_terrain, weld_terrain,
+caulk_hidden_faces, drop_sliver_faces, terrain_from_collision,
+approximate_curves in settings.lua) are on by default. When a map still
 fails, the test script decompiles it again with all of them off and
 compiles that; the result then says "ONLY WITHOUT THE DECOMPILER FIXES".
+
+Two more repairs, for problem polygons the vertex lift cannot reach:
+- Fan tips: the points are often in the middle of long edges, far from any
+  vertex: thin fans of the original compile (one tip vertex, its far side
+  split by the corners of the next surface; Big_House's railbed). For each
+  terrain triangle within 0.5 units of a point, the vertex opposite its
+  shortest edge (the tip) is lifted, which puts the fan in a plane of its
+  own (fan_tips).
+- Faces cut by thin brushes: a brush touching a face makes a hole in it; a
+  long thin hole (the end of an 8 unit slab against the sky box in narvik,
+  maaloy; a plank against a wall in Harbor_extra) gives q3map a thin merged
+  polygon ("added N points for thin polygons" in the log). If the problem
+  polygon lies on an axial plane, the faces on that plane of brushes at most
+  16 units across (not sky brushes) are moved 0.25 units into their brush
+  (repair_sky_contact). A tiny problem polygon (at most 1 unit: the corners
+  of two rotated coplanar brushes a fraction of a unit apart, de_militia)
+  gets the face of the smallest brush there moved, whatever its size. If the
+  map then leaks (a moved brush sealed the map, as in maaloy), the last move
+  is undone and that face is not moved again; a further leak undoes the move
+  before it.
+- Other brush faces: if no face was moved that way, the smallest brush with a
+  face whose plane holds the problem points (any plane) gets that face moved
+  0.25 units in (nudge_brush_face; nn_lfmjump's pipes of rotated brushes).
+  When terrain repairs leave the same problem polygon twice, or find nothing
+  to lift, these brush repairs are tried as well.
+- Thin strips: if the points of a problem polygon on terrain lie within 1
+  unit of one line, the terrain quads inside that band are removed
+  (remove_thin_strip; such strips are hardly visible).
+- Stuck terrain: when lifting leaves the same problem polygon twice, the
+  smallest terrain quad with a triangle holding all its points is removed
+  (remove_problem_quad; normandy_farm: two edges of a fan a fraction of a
+  degree apart).
+- Block grid: when the repairs reach nothing, the map is compiled again
+  with q3map's 1024 unit block grid, as the originals were (carentan_mg's sky
+  ceiling: without the grid q3map merges its pieces across the whole map).
+- Flat curves: a problem polygon on a flat curve patch (overlapping
+  coplanar curves: tankers_field's gable boards) gets that patch moved 0.5
+  units to the side it faces (lift_flat_curve), once per patch.
+- After 5 single lifts in one map, the middle vertex of every terrain
+  triangle thinner than the lift height is lifted at once (whole map), so
+  maps with many problem spots do not use up their 30 repairs one by one.
 
 The test script also:
 - accepts a failed vis when the original BSP has no vis data either (lump 28

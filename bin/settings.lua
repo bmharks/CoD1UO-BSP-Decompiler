@@ -41,3 +41,8 @@ approximate_curves = 1	-- CoD1: 1 writes curves whose draw triangles do not fit 
 
 snap_terrain = 1		-- CoD1: 1 moves terrain vertices within 0.35 units of a brush corner onto it
 						-- (the draw vertices are rounded; q3map fails on the slivers otherwise)
+caulk_hidden_faces = 1	-- CoD1: 1 writes brush faces the original compile did not draw (no draw triangle
+						-- of their material on them) as caulk: hidden in the original too, and q3map
+						-- fails to triangulate many of them (thin sides of sheets, long strips)
+weld_terrain = 1		-- CoD1: 1 welds terrain vertices of a surface closer than 0.5 units (rounded copies
+						-- of one point: q3map fails to triangulate the slivers between them)

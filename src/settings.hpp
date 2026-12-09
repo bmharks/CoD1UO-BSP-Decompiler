@@ -39,6 +39,8 @@ struct Settings
     bool terrain_from_collision; // CoD1: write terrain patches from the exact grids of the patch collision lump
     bool approximate_curves; // CoD1: curves that do not fit exactly are written with approximate texture coordinates
     bool snap_terrain;     // CoD1: move terrain vertices onto the brush corners they were rounded from
+    bool caulk_hidden_faces; // CoD1: brush faces the original compile did not draw are written as caulk
+    bool weld_terrain;     // CoD1: weld terrain vertices closer than 0.5 units (rounded copies of one point)
     bool drop_sliver_faces; // drop brush faces thinner than 0.1 units (if the brush stays nearly the same)
 
     Settings() :
@@ -71,6 +73,8 @@ struct Settings
         terrain_from_collision(true),
         approximate_curves(true),
         snap_terrain(true),
+        weld_terrain(true),
+        caulk_hidden_faces(true),
         drop_sliver_faces(true)
     {
     }

@@ -310,6 +310,20 @@ int initialise_settings(Settings &settings, const char *filename)
         }
         lua_pop(lua_state, 1);
 
+        lua_getglobal(lua_state, "caulk_hidden_faces");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.caulk_hidden_faces = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        lua_getglobal(lua_state, "weld_terrain");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.weld_terrain = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
         ////////////////
 
     }

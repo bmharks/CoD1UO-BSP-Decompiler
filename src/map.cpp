@@ -23,6 +23,7 @@ namespace
     const double WINDING_EPSILON = 0.01;  // distance at which a point is considered on a plane
     const double WINDING_SIZE = 262144.0; // half size of a base winding, larger than any map
     const double FACE_EPSILON = 0.25;     // tolerance used when matching triangles to brush faces (draw vertices are rounded)
+    const double FACE_PARALLEL = 0.9;     // min. |dot| of a draw triangle's normal and the brush face's (rounded vertices tilt it)
     const double SNAP_EPSILON = 0.01;     // brush points closer than this to an integer are snapped
     const double SLIVER_FACE = 0.1;       // brush faces thinner than this are dropped (drop_sliver_faces)...
     const double SLIVER_FACE_GROWTH = 0.5; // ...if the brush grows by at most this without them
@@ -164,10 +165,45 @@ namespace
         return normal;
     }
 
+    // The three points written for each sloped plane: brushes meeting on a sloped plane (the
+    // two sides of a seam, one plane in the BSP) get the same points, reversed for the other
+    // side, so q3map derives exactly the same plane for both. Points taken from each brush's own
+    // face and rounded differ slightly, and the faces then overlap or leave a sliver along the
+    // seam that q3map cannot triangulate. Cleared for each map.
+    std::unordered_map<std::string, std::vector<Position> > shared_plane_points;
+
+    std::string plane_key(const Normal &normal, double distance)
+    {
+        char key[128];
+        snprintf(key, sizeof(key), "%.5f %.5f %.5f %.3f", normal.x + 0.0, normal.y + 0.0, normal.z + 0.0, distance + 0.0);
+        return key;
+    }
+
     // picks three points of the face winding that define the plane as accurately as possible,
     // ordered so that q3map derives the same (outward facing) normal
     bool plane_points(const Winding &winding, const BrushPlane &plane, Position points[3])
     {
+        bool axial = fabs(plane.normal.x) > 0.99999 || fabs(plane.normal.y) > 0.99999 || fabs(plane.normal.z) > 0.99999;
+        if (!axial)
+        {
+            std::unordered_map<std::string, std::vector<Position> >::const_iterator it = shared_plane_points.find(plane_key(plane.normal, plane.distance));
+            if (it != shared_plane_points.end())
+            {
+                points[0] = it->second[0];
+                points[1] = it->second[1];
+                points[2] = it->second[2];
+                return true;
+            }
+            it = shared_plane_points.find(plane_key(plane.normal * -1.0, -plane.distance));
+            if (it != shared_plane_points.end())
+            {
+                points[0] = it->second[2];
+                points[1] = it->second[1];
+                points[2] = it->second[0];
+                return true;
+            }
+        }
+
         size_t n = winding.size();
         double best = -1.0;
         size_t bi = 0, bj = 0, bk = 0;
@@ -210,13 +246,26 @@ namespace
             snapped[i] = Position(snap(points[i].x), snap(points[i].y), snap(points[i].z));
         }
 
+        // every corner of the face must stay on the snapped plane: a small turn of the plane moves
+        // the far end of a long face (a tilt of 0.26 degrees moves a point 100 units away by 0.45),
+        // which leaves tiny edges q3map cannot triangulate where the face meets its neighbours
         Normal snapped_normal = map_plane_normal(snapped[0], snapped[1], snapped[2]);
-        if (dot(snapped_normal, plane.normal) > 0.99999 && fabs(dot(snapped_normal, snapped[0]) - plane.distance) < 0.01)
+        bool intact = dot(snapped_normal, plane.normal) > 0.99999;
+        double snapped_distance = dot(snapped_normal, snapped[0]);
+        for (size_t i = 0; i < n && intact; i++)
+        {
+            intact = fabs(dot(snapped_normal, winding[i]) - snapped_distance) < 0.01;
+        }
+        if (intact)
         {
             for (int i = 0; i < 3; i++)
             {
                 points[i] = snapped[i];
             }
+        }
+        if (!axial)
+        {
+            shared_plane_points[plane_key(plane.normal, plane.distance)] = std::vector<Position>(points, points + 3);
         }
         return true;
     }
@@ -679,7 +728,9 @@ namespace
                     {
                         inside = false;
                     }
-                    else if (d >= -FACE_EPSILON && fabs(dot(plane.normal, normal)) > 0.999 &&
+                    // the normal of a small or thin draw triangle can be tilted by its rounded
+                    // vertices (0.25 over 2.5 units is 6 degrees); its points are on the plane anyway
+                    else if (d >= -FACE_EPSILON && fabs(dot(plane.normal, normal)) > FACE_PARALLEL &&
                              (plane.material_id == material_id || !strcmp(material_name(bsp, plane.material_id), material_name(bsp, material_id))))
                     {
                         on_face = true;
@@ -2585,6 +2636,148 @@ namespace
 
     const double FaceTextureLookup::CELL = 256.0;
 
+    // Which brush faces the original compile drew (CoD1): any draw triangle of the face's
+    // material on its plane, inside it. A face that was not drawn (hidden against another
+    // brush, outside the map, culled) is written as caulk (caulk_hidden_faces): q3map would draw
+    // it otherwise, and its extra surfaces (thin sides of sheets, long strips) are what q3map's
+    // merged polygons then fail to triangulate. It was not visible in the original either.
+    struct DrawnFaceLookup
+    {
+        struct Entry
+        {
+            Position p[3];
+            Normal normal;
+            unsigned int material_id;
+        };
+
+        std::vector<Entry> entries;
+        std::unordered_map<long long, std::vector<unsigned int> > cells;
+
+        void build(BSP_Handle *bsp, const Model &model)
+        {
+            const DrawVertex1 *vertices = bsp->array<DrawVertex1>(DRAWVERTICES);
+            const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
+            const TriangleSoup *soups = bsp->array<TriangleSoup>(TRIANGLESOUPS);
+            unsigned int vertex_count = bsp->size(DRAWVERTICES);
+            unsigned int triangle_count = bsp->size(DRAWINDICES);
+
+            for (unsigned int s = model.trianglesoups_offset; s < model.trianglesoups_offset + model.trianglesoups_size && s < bsp->size(TRIANGLESOUPS); s++)
+            {
+                const TriangleSoup &soup = soups[s];
+                if ((soup.triangle_length % 3) || (soup.triangle_offset % 3))
+                {
+                    continue;
+                }
+                for (unsigned int i = 0; i < soup.triangle_length / 3; i++)
+                {
+                    unsigned int t = (soup.triangle_offset / 3) + i;
+                    if (t >= triangle_count)
+                    {
+                        break;
+                    }
+                    Entry entry;
+                    bool valid = true;
+                    for (int v = 0; v < 3 && valid; v++)
+                    {
+                        unsigned int index = soup.vertex_offset + indices[t].vertex[v];
+                        valid = index < vertex_count;
+                        if (valid)
+                        {
+                            entry.p[v] = vertex_position(vertices[index]);
+                        }
+                    }
+                    Normal normal = valid ? cross(entry.p[1] - entry.p[0], entry.p[2] - entry.p[0]) : Normal(0, 0, 0);
+                    if (!valid || normal.length() < 1e-6)
+                    {
+                        continue;
+                    }
+                    entry.normal = normal / normal.length();
+                    entry.material_id = soup.material_id;
+
+                    unsigned int id = entries.size();
+                    entries.push_back(entry);
+                    Position mins = entry.p[0], maxs = entry.p[0];
+                    for (int v = 1; v < 3; v++)
+                    {
+                        mins = Position(std::min(mins.x, entry.p[v].x), std::min(mins.y, entry.p[v].y), std::min(mins.z, entry.p[v].z));
+                        maxs = Position(std::max(maxs.x, entry.p[v].x), std::max(maxs.y, entry.p[v].y), std::max(maxs.z, entry.p[v].z));
+                    }
+                    for (long long cx = FaceTextureLookup::cell(mins.x - FACE_EPSILON); cx <= FaceTextureLookup::cell(maxs.x + FACE_EPSILON); cx++)
+                        for (long long cy = FaceTextureLookup::cell(mins.y - FACE_EPSILON); cy <= FaceTextureLookup::cell(maxs.y + FACE_EPSILON); cy++)
+                            for (long long cz = FaceTextureLookup::cell(mins.z - FACE_EPSILON); cz <= FaceTextureLookup::cell(maxs.z + FACE_EPSILON); cz++)
+                            {
+                                cells[BrushLookup::key(cx, cy, cz)].push_back(id);
+                            }
+                }
+            }
+        }
+
+        // true if a draw triangle of the material lies on the face (overlapping it)
+        bool drawn(const Winding &winding, const BrushPlane &plane, BSP_Handle *bsp) const
+        {
+            if (winding.size() < 3)
+            {
+                return false;
+            }
+            Position mins = winding[0], maxs = winding[0], center(0, 0, 0);
+            for (size_t i = 0; i < winding.size(); i++)
+            {
+                mins = Position(std::min(mins.x, winding[i].x), std::min(mins.y, winding[i].y), std::min(mins.z, winding[i].z));
+                maxs = Position(std::max(maxs.x, winding[i].x), std::max(maxs.y, winding[i].y), std::max(maxs.z, winding[i].z));
+                center += winding[i];
+            }
+            center /= (double) winding.size();
+            // inside() wants the normal of the winding's own order (it may be the plane's flipped)
+            Normal winding_normal = cross(winding[1] - winding[0], winding[2] - winding[0]);
+            for (size_t i = 3; dot(winding_normal, winding_normal) < 1e-6 && i < winding.size(); i++)
+            {
+                winding_normal = cross(winding[1] - winding[0], winding[i] - winding[0]);
+            }
+            if (winding_normal.length() <= 0.0)
+            {
+                return false;
+            }
+            winding_normal /= winding_normal.length();
+            for (long long cx = FaceTextureLookup::cell(mins.x); cx <= FaceTextureLookup::cell(maxs.x); cx++)
+                for (long long cy = FaceTextureLookup::cell(mins.y); cy <= FaceTextureLookup::cell(maxs.y); cy++)
+                    for (long long cz = FaceTextureLookup::cell(mins.z); cz <= FaceTextureLookup::cell(maxs.z); cz++)
+                    {
+                        std::unordered_map<long long, std::vector<unsigned int> >::const_iterator it = cells.find(BrushLookup::key(cx, cy, cz));
+                        if (it == cells.end())
+                        {
+                            continue;
+                        }
+                        for (size_t c = 0; c < it->second.size(); c++)
+                        {
+                            const Entry &entry = entries[it->second[c]];
+                            if (fabs(dot(entry.normal, plane.normal)) < FACE_PARALLEL)
+                            {
+                                continue;
+                            }
+                            if (entry.material_id != plane.material_id && strcmp(material_name(bsp, entry.material_id), material_name(bsp, plane.material_id)))
+                            {
+                                continue;
+                            }
+                            bool on_plane = true;
+                            for (int v = 0; v < 3 && on_plane; v++)
+                            {
+                                on_plane = fabs(dot(plane.normal, entry.p[v]) - plane.distance) <= FACE_EPSILON;
+                            }
+                            if (!on_plane)
+                            {
+                                continue;
+                            }
+                            Position triangle_center = (entry.p[0] + entry.p[1] + entry.p[2]) / 3.0;
+                            if (FaceTextureLookup::inside(triangle_center, &winding[0], winding.size(), winding_normal) || FaceTextureLookup::inside(center, entry.p, 3, entry.normal))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+            return false;
+        }
+    };
+
     ////////////////////////////////////////////////////////////////
     // Quad strips (CoD1 terrain patches with 2 rows)
     ////////////////////////////////////////////////////////////////
@@ -3276,7 +3469,7 @@ namespace
     const double TJ_FACING_EPSILON = 0.5;     // min. dot product of the normal of a new triangle and the area's normal
     const double TJ_LINE_EPSILON = 0.3;       // distance of a vertex to a straight border (draw vertices are rounded)
     const double TJ_OUTSIDE_EPSILON = 0.01;   // barycentric tolerance for samples just outside a border moved by a collapse
-    const double SLIVER_HEIGHT = 0.1;         // triangles thinner than this are not written
+    const double SLIVER_HEIGHT = 0.3;         // triangles thinner than this are not written (draw vertices are rounded to about 0.25)
     const double CORNER_SNAP = 0.35;          // terrain vertices this close to a brush corner are moved onto it
     const double TJ_MIN_AREA = 0.01;          // twice the area of the smallest triangle created
     const double TJ_ST_EPSILON = 0.001;       // allowed change of interpolated texture coordinates
@@ -3601,7 +3794,14 @@ namespace
                     }
                     Vector n = triangle_cross(triangle);
                     double area = n.length();
-                    if (area < TJ_MIN_AREA || dot(n / area, normal) < TJ_FACING_EPSILON)
+                    // nor slivers: a long thin strip (a roof's 0.75 unit fascia) collapsed along
+                    // its straight edge becomes triangles q3map fails to triangulate
+                    double longest = 0.0;
+                    for (int e = 0; e < 3; e++)
+                    {
+                        longest = std::max(longest, (position(triangle.v[(e + 1) % 3]) - position(triangle.v[e])).length());
+                    }
+                    if (area < TJ_MIN_AREA || dot(n / area, normal) < TJ_FACING_EPSILON || area / longest < SLIVER_HEIGHT)
                     {
                         valid = false;
                     }
@@ -4425,8 +4625,142 @@ namespace
         fprintf(output, ")\n  }\n }\n");
     }
 
+    // Draw vertices are rounded to about 0.25 units, so one source point can become several draw
+    // vertices up to 0.5 apart, with slivers between them that q3map's merged terrain polygons
+    // cannot be triangulated with ("triangulation failed!"). Vertices of a surface closer than
+    // WELD_DISTANCE are welded onto the "roundest" of them (whole units before halves; the same
+    // choice in every surface, so neighbouring surfaces stay closed): an edge collapse, the
+    // triangles between them disappear. Returns the number of vertices welded.
+    const double WELD_DISTANCE = 0.5;
+
+    inline int roundness(const Position &p)
+    {
+        int score = 0;
+        const double c[3] = { p.x, p.y, p.z };
+        for (int i = 0; i < 3; i++)
+        {
+            score += (fabs(c[i] - floor(c[i] + 0.5)) < 0.001) ? 2 : (fabs(c[i] * 2.0 - floor(c[i] * 2.0 + 0.5)) < 0.001) ? 1 : 0;
+        }
+        return score;
+    }
+
     template <typename DrawVertex>
-    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const CurveSet *curve_set, const TerrainGridSet *grid_set, const Position &origin, const std::vector<int> &soup_groups, int group, unsigned int &written, unsigned int &skipped, unsigned int &snapped, unsigned int &covered)
+    unsigned int weld_close_vertices(const DrawVertex *vertices, std::vector<IndexedTriangle> &triangles)
+    {
+        std::vector<unsigned int> used;
+        for (size_t t = 0; t < triangles.size(); t++)
+        {
+            for (int v = 0; v < 3; v++)
+            {
+                used.push_back(triangles[t].v[v]);
+            }
+        }
+        std::sort(used.begin(), used.end());
+        used.erase(std::unique(used.begin(), used.end()), used.end());
+        if (used.size() < 2)
+        {
+            return 0;
+        }
+
+        // roundest first; ties by position, so the choice does not depend on the surface
+        std::vector<std::pair<Position, unsigned int> > order;
+        for (size_t i = 0; i < used.size(); i++)
+        {
+            order.push_back(std::make_pair(vertex_position(vertices[used[i]]), used[i]));
+        }
+        std::sort(order.begin(), order.end(), [](const std::pair<Position, unsigned int> &a, const std::pair<Position, unsigned int> &b)
+        {
+            int ra = roundness(a.first), rb = roundness(b.first);
+            if (ra != rb) return ra > rb;
+            if (a.first.x != b.first.x) return a.first.x < b.first.x;
+            if (a.first.y != b.first.y) return a.first.y < b.first.y;
+            if (a.first.z != b.first.z) return a.first.z < b.first.z;
+            return a.second < b.second;
+        });
+
+        // grid of cells WELD_DISTANCE wide: the neighbours of a vertex are in the 27 cells around it
+        std::unordered_map<long long, std::vector<size_t> > cells;
+        auto cell_key = [](long long x, long long y, long long z) { return (x * 73856093LL) ^ (y * 19349663LL) ^ (z * 83492791LL); };
+        auto cell_of = [](double c) { return (long long) floor(c / WELD_DISTANCE); };
+        for (size_t i = 0; i < order.size(); i++)
+        {
+            const Position &p = order[i].first;
+            cells[cell_key(cell_of(p.x), cell_of(p.y), cell_of(p.z))].push_back(i);
+        }
+
+        std::unordered_map<unsigned int, unsigned int> target; // vertex: the vertex it is welded onto
+        std::vector<bool> assigned(order.size(), false);
+        unsigned int count = 0;
+        for (size_t i = 0; i < order.size(); i++)
+        {
+            if (assigned[i])
+            {
+                continue;
+            }
+            assigned[i] = true;
+            const Position &p = order[i].first;
+            long long cx = cell_of(p.x), cy = cell_of(p.y), cz = cell_of(p.z);
+            for (long long dx = -1; dx <= 1; dx++)
+                for (long long dy = -1; dy <= 1; dy++)
+                    for (long long dz = -1; dz <= 1; dz++)
+                    {
+                        std::unordered_map<long long, std::vector<size_t> >::const_iterator it = cells.find(cell_key(cx + dx, cy + dy, cz + dz));
+                        if (it == cells.end())
+                        {
+                            continue;
+                        }
+                        for (size_t k = 0; k < it->second.size(); k++)
+                        {
+                            size_t j = it->second[k];
+                            if (!assigned[j] && (order[j].first - p).length() <= WELD_DISTANCE + 0.001)
+                            {
+                                assigned[j] = true;
+                                target[order[j].second] = order[i].second;
+                                count++;
+                            }
+                        }
+                    }
+        }
+        if (!count)
+        {
+            return 0;
+        }
+
+        std::vector<IndexedTriangle> kept;
+        for (size_t t = 0; t < triangles.size(); t++)
+        {
+            IndexedTriangle triangle = triangles[t];
+            Position before[3], after[3];
+            for (int v = 0; v < 3; v++)
+            {
+                before[v] = vertex_position(vertices[triangle.v[v]]);
+                std::unordered_map<unsigned int, unsigned int>::const_iterator it = target.find(triangle.v[v]);
+                if (it != target.end())
+                {
+                    triangle.v[v] = it->second;
+                }
+                after[v] = vertex_position(vertices[triangle.v[v]]);
+            }
+            if (triangle.v[0] == triangle.v[1] || triangle.v[1] == triangle.v[2] || triangle.v[0] == triangle.v[2])
+            {
+                continue;
+            }
+            // collapsed to a sliver, or turned over by the move
+            Vector n_before = cross(before[1] - before[0], before[2] - before[0]);
+            Vector n_after = cross(after[1] - after[0], after[2] - after[0]);
+            double longest = std::max((after[1] - after[0]).length(), std::max((after[2] - after[1]).length(), (after[0] - after[2]).length()));
+            if (n_after.length() < 0.001 || n_after.length() / longest < SLIVER_HEIGHT || dot(n_before, n_after) <= 0.0)
+            {
+                continue;
+            }
+            kept.push_back(triangle);
+        }
+        triangles.swap(kept);
+        return count;
+    }
+
+    template <typename DrawVertex>
+    void write_model_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const BrushLookup &lookup, const CollisionLookup &collision, const CurveSet *curve_set, const TerrainGridSet *grid_set, const Position &origin, const std::vector<int> &soup_groups, int group, unsigned int &written, unsigned int &skipped, unsigned int &snapped, unsigned int &covered, unsigned int &welded_vertices)
     {
         const DrawVertex *vertices = bsp->array<DrawVertex>(DRAWVERTICES);
         const DrawIndex *indices = bsp->array<DrawIndex>(DRAWINDICES);
@@ -4505,6 +4839,11 @@ namespace
                 triangles.push_back(triangle);
             }
 
+            if (settings.map_version == 1 && settings.weld_terrain)
+            {
+                welded_vertices += weld_close_vertices(vertices, triangles);
+            }
+
             if (curve_set)
             {
                 std::unordered_map<unsigned int, std::vector<unsigned int> >::const_iterator it = curve_set->soup_curves.find(s);
@@ -4580,6 +4919,7 @@ namespace
 void write_map(BSP_Handle *bsp, const std::string &bsp_path, const std::string &bsp_name, const Settings &settings)
 {
     printf("Writing map file...\n");
+    shared_plane_points.clear();
 
     std::string output_filename = bsp_path + bsp_name + ".map";
     FILE *output = fopen(output_filename.c_str(), "wb+");
@@ -5700,7 +6040,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     }
 
     unsigned int brush_total = 0, brush_failed = 0, side_dropped = 0;
-    unsigned int triangles_written = 0, triangles_skipped = 0, triangles_snapped = 0, triangles_covered = 0;
+    unsigned int triangles_written = 0, triangles_skipped = 0, triangles_snapped = 0, triangles_covered = 0, triangles_welded = 0;
 
     Model *models = bsp->array<Model>(MODELS);
     unsigned int model_count = bsp->size(MODELS);
@@ -5720,7 +6060,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
             fprintf(stderr, "WARNING: no texture images found in the .pk3 files of `%s', brush textures are not aligned\n", settings.game_path.c_str());
         }
     }
-    unsigned int faces_aligned = 0, faces_unaligned = 0;
+    unsigned int faces_aligned = 0, faces_unaligned = 0, faces_hidden = 0;
     unsigned int portals_written = 0;
 
     // collision surfaces of the solid patches (CoD1), shared by all models
@@ -5796,6 +6136,11 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         {
             face_textures.build(bsp, model, texture_sizes);
         }
+        DrawnFaceLookup drawn_faces;
+        if (settings.map_version == 1 && settings.caulk_hidden_faces)
+        {
+            drawn_faces.build(bsp, model);
+        }
 
         // the brushes of the cullgroups (world only), collected per entity in temporary files
         std::vector<int> brush_groups;
@@ -5864,6 +6209,27 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                         faces_unaligned++;
                     }
                 }
+                // faces the original compile did not draw are written as caulk
+                std::vector<bool> side_hidden(side_materials.size(), false);
+                if (settings.map_version == 1 && settings.caulk_hidden_faces)
+                {
+                    for (size_t i = 0; i < side_materials.size(); i++)
+                    {
+                        if (!strncmp(brush_side_texture(bsp, side_materials[i]), "textures/common/", 16))
+                        {
+                            continue; // tool textures are not drawn anyway
+                        }
+                        BrushPlane plane;
+                        plane.normal = map_plane_normal(side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2]);
+                        plane.distance = dot(plane.normal, side_points[i * 3]);
+                        plane.material_id = side_materials[i];
+                        if (side_textures[i].empty() && !drawn_faces.drawn(side_windings[i], plane, bsp))
+                        {
+                            side_hidden[i] = true;
+                            faces_hidden++;
+                        }
+                    }
+                }
                 for (size_t i = 0; i < side_points.size(); i++)
                 {
                     side_points[i] += origin;
@@ -5902,7 +6268,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
 
                 for (size_t i = 0; i < side_materials.size(); i++)
                 {
-                    write_brush(target, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]), side_textures[i].empty() ? NULL : &side_textures[i][0]);
+                    write_brush(target, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], side_hidden[i] ? "textures/common/caulk" : brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]), side_hidden[i] || side_textures[i].empty() ? NULL : &side_textures[i][0]);
                 }
 
                 fprintf(target, "}\n");
@@ -5949,7 +6315,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         {
             if (bsp->cod_version == 1)
             {
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, grid_set, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped, triangles_covered);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, grid_set, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped, triangles_covered, triangles_welded);
 
                 // the curves which are not drawn (tool materials) collide in the world
                 if (m == 0)
@@ -5965,7 +6331,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
             }
             else if (bsp->cod_version == 2)
             {
-                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, NULL, NULL, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped, triangles_covered);
+                write_model_triangles<DrawVertex2>(bsp, output, settings, model, lookup, collision, NULL, NULL, origin, soup_groups, -1, triangles_written, triangles_skipped, triangles_snapped, triangles_covered, triangles_welded);
             }
         }
 
@@ -5991,7 +6357,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                     fclose(group_files[g]);
                     group_files[g] = NULL;
                 }
-                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, grid_set, origin, soup_groups, (int) g, triangles_written, triangles_skipped, triangles_snapped, triangles_covered);
+                write_model_triangles<DrawVertex1>(bsp, output, settings, model, lookup, collision, &curves, grid_set, origin, soup_groups, (int) g, triangles_written, triangles_skipped, triangles_snapped, triangles_covered, triangles_welded);
                 fprintf(output, "}\n");
             }
         }
@@ -6012,6 +6378,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     if (!texture_sizes.empty())
     {
         printf("    %u brush faces with recovered texture alignment, %u without (not drawn, or image unreadable)\n", faces_aligned, faces_unaligned);
+        if (faces_hidden)
+        {
+            printf("    %u brush faces written as caulk (the original compile did not draw them)\n", faces_hidden);
+        }
         if (texture_sizes.missing)
         {
             printf("    %u materials have no image in the .pk3 files: aligned for q3map's default size (%ux%u)\n", texture_sizes.missing, TextureSizes::MISSING_IMAGE_SIZE, TextureSizes::MISSING_IMAGE_SIZE);
@@ -6029,6 +6399,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     if (triangles_snapped)
     {
         printf("    %u terrain vertices moved onto brush corners (up to %g units; the draw vertices are rounded)\n", triangles_snapped, CORNER_SNAP);
+    }
+    if (triangles_welded)
+    {
+        printf("    %u terrain vertices welded onto one closer than %g units (rounded copies of one point)\n", triangles_welded, WELD_DISTANCE);
     }
 }
 
