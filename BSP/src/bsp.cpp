@@ -499,10 +499,31 @@ namespace BSP
                     quotes.push_back(q);
                 }
             }
-            if (line[0] == '"' && quotes.size() >= 4)
+            if (line[0] == '"' && quotes.size() == 7 && quotes[3] + 1 < line.size() && line[quotes[3] + 1] != ' ' && line[quotes[3] + 1] != '\t')
             {
-                // "key" "value" (a quote inside the value is kept: the value ends at the last one)
-                entity.pairs[line.substr(1, quotes[1] - 1)] = line.substr(quotes[2] + 1, quotes.back() - quotes[2] - 1);
+                // two pairs run together, the second key's opening quote missing (mp_st_come_dumont:
+                // "origin" "-1076 -2320 -76"angles" "0 90 0"); the game reads both. Kept as one
+                // value, the line made q3map stop ("ParseEpair: key 'angles"' contains a "")
+                entity.pairs[line.substr(1, quotes[1] - 1)] = line.substr(quotes[2] + 1, quotes[3] - quotes[2] - 1);
+                std::string key = line.substr(quotes[3] + 1, quotes[4] - quotes[3] - 1);
+                size_t key_end = key.find_last_not_of(" \t");
+                key = (key_end == std::string::npos) ? "" : key.substr(0, key_end + 1);
+                if (!key.empty())
+                {
+                    entity.pairs[key] = line.substr(quotes[5] + 1, quotes[6] - quotes[5] - 1);
+                }
+            }
+            else if (line[0] == '"' && quotes.size() >= 4)
+            {
+                // "key" "value" (a quote inside the value is kept: the value ends at the last one).
+                // A key of only spaces (mp_uo_warehouse: "                     " "   ") is
+                // skipped: the game ignores it, but q3map strips it to "" "" in the BSP and vis
+                // then stops with "ParseEntity: EOF without closing brace"
+                std::string key = line.substr(1, quotes[1] - 1);
+                if (key.find_first_not_of(" \t") != std::string::npos)
+                {
+                    entity.pairs[key] = line.substr(quotes[2] + 1, quotes.back() - quotes[2] - 1);
+                }
             }
             else if (line[0] != '"' && quotes.size() == 3)
             {

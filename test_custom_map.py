@@ -149,6 +149,69 @@ def setup(custom_pk3, extra_pk3s, wine=True):
         prepare_wine()
 
 
+SHARED_SHADERTYPES = os.path.join(WORK, 'Call of Duty', 'uo', 'shadertypes')
+ADDED_SHADERTYPES = os.path.join(SHARED_SHADERTYPES, 'added_by_test.txt')  # what install_shadertypes put into the shared folder
+
+
+def install_shadertypes(original):
+    """q3map reads shader types only from uo/shadertypes/world/<type>.stype on disk (the type is
+    the part of a material name before '@': mp_market/nonsolid@flags is world/nonsolid), never
+    from the pk3. Custom maps ship their own types in the pk3's shadertypes folder, sometimes in
+    another category than world (mp_market: model/nonsolid.stype; its map needs
+    world/nonsolid). Each .stype of the extracted pk3 (original) whose name the tools' world
+    folder lacks is installed as world/<name>.stype, a world/ one in the pk3 first. Stock types
+    are never replaced. With a job folder the job gets its own world folder (links to the stock
+    files plus these); without one they go into the shared folder and are removed again by the
+    next call. Returns the names installed."""
+    target = os.path.join(GAME, 'uo', 'shadertypes')
+    shared_world = os.path.join(SHARED_SHADERTYPES, 'world')
+    if os.path.isfile(ADDED_SHADERTYPES):
+        # left by the last test without a job folder (also one that was interrupted)
+        for name in open(ADDED_SHADERTYPES).read().split():
+            path = os.path.join(shared_world, os.path.basename(name))
+            if os.path.isfile(path):
+                os.remove(path)
+        os.remove(ADDED_SHADERTYPES)
+    private = os.path.abspath(target) != os.path.abspath(SHARED_SHADERTYPES)  # a job folder's (a link)
+    if private and not os.path.islink(target):
+        shutil.rmtree(target)  # the last test's own folder
+        os.symlink(SHARED_SHADERTYPES, target)
+
+    stock = {n.lower() for n in os.listdir(shared_world)} if os.path.isdir(shared_world) else set()
+    found = {}  # name.stype (lower case): path, world/ first
+    for root, dirs, files in os.walk(original):
+        parts = os.path.relpath(root, original).replace(os.sep, '/').lower().split('/')
+        if parts[0] != 'shadertypes':
+            continue
+        for name in files:
+            key = name.lower()
+            if not key.endswith('.stype') or key in stock:
+                continue
+            if key not in found or parts[1:] == ['world']:
+                found[key] = os.path.join(root, name)
+    if not found:
+        return []
+    if private:
+        # a world folder of this job's own: links to the stock types plus the pk3's
+        os.remove(target)
+        world = os.path.join(target, 'world')
+        os.makedirs(world)
+        for category in os.listdir(SHARED_SHADERTYPES):
+            if category != 'world':
+                os.symlink(os.path.join(SHARED_SHADERTYPES, category), os.path.join(target, category))
+        for name in os.listdir(shared_world):
+            os.symlink(os.path.join(shared_world, name), os.path.join(world, name))
+    else:
+        world = shared_world
+    for key, path in sorted(found.items()):
+        destination = os.path.join(world, key)
+        if not private:
+            with open(ADDED_SHADERTYPES, 'a') as out:
+                out.write(key + '\n')
+        shutil.copyfile(path, destination)
+    return sorted(os.path.splitext(k)[0] for k in found)
+
+
 def prepare_wine():
     # wine prefix with drive K: on custom_test (the light compiler wants a "game" folder in the path)
     if not os.path.isdir(os.path.join(PREFIX, 'dosdevices')):
@@ -1121,6 +1184,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
         if not zipfile.is_zipfile(extra):
             fail('%s is not a .pk3 (zip) file' % extra)
     setup(custom, options.extra, wine)
+    shadertypes = install_shadertypes(original)
     built, results, failures = [], [], []
     say = (lambda text: None) if quiet else (lambda text: print(text, flush=True))
     try:
@@ -1192,6 +1256,8 @@ def test_pk3(custom, options, quiet=False, wine=True):
     if built:
         output = os.path.join(options.output or os.path.join(WORK, 'output'), stem + options.suffix + '.pk3')
         files, notes = package(custom, built, options.suffix, output)
+    if shadertypes:
+        notes.append('shader types from the pk3 installed for q3map as world/: %s' % ', '.join(shadertypes))
     return {'built': built, 'results': results, 'failures': failures, 'output': output, 'files': files, 'notes': notes, 'work': work}
 
 

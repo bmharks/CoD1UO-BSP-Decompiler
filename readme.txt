@@ -610,11 +610,14 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
    failure is LoadPortals rather than a vis error.
 
 4. Small ones
-   a. mp_st_come_dumont: two key/value pairs joined on one line of the entity
-      lump: "origin" "-1076 -2320 -76"angles" "0 90 0". The line parser
-      (Lump<Entity>::read in BSP/src/bsp.cpp) takes the value up to the last
-      quote, so the key becomes origin with a broken value. Split a line with
-      6 quotes where the 4th is followed directly by a key: "k1" "v1"k2" "v2".
+   a. FIXED (2026-12-09). mp_st_come_dumont: two key/value pairs joined on
+      one line of the entity lump: "origin" "-1076 -2320 -76"angles" "0 90 0".
+      Lump<Entity>::read (BSP/src/bsp.cpp) now splits a line with 7 quotes
+      whose 4th is followed directly by a key into both pairs, as the game
+      reads it. mp_uo_warehouse: keys of only spaces ("                     "
+      "   "); q3map strips them to "" "" in the BSP and vis stops with
+      "ParseEntity: EOF without closing brace". Such keys are now skipped (the
+      game ignores them). Both maps compile.
    b. MAX_MAP_PATCHCOLLIDES (6): BHC-UOTraining, island_assault_raw,
       mp_haugesund_docks, trenchville, trenchville_beta2,
       research_facility_ru. MAX_MAP_DRAW_INDEXES (4): feupsy,
@@ -634,8 +637,15 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
       not covered by the collision grids: non-colliding terrain, single
       triangles).
    c. Missing shader types in the UO tools: world/nonsolid (mp_market),
-      world/bswat (swat_deathtrap). Could be mapped to a known type, or the
-      shader file left out.
+      world/bswat (swat_deathtrap). q3map reads types only from
+      uo/shadertypes/world/ on disk, never from the pk3. FIXED for maps that
+      ship the type: the test script (install_shadertypes) installs every
+      .stype in the pk3's shadertypes folder (any category: mp_market has
+      model/nonsolid.stype) that the tools lack as world/<name>.stype, in the
+      job's own shadertypes folder; stock types are never replaced. mp_market
+      compiles. Someone compiling a decompiled map by hand must copy those
+      files into their own uo/shadertypes/world. swat_deathtrap: not checked
+      whether its pk3 has bswat.
 
 5. "triangulation failed!" on curves left as terrain (work in progress)
    Of the 69 maps failing with problem points, 42 fail on a patch surface
@@ -699,6 +709,26 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
    Repairs still cost q3map runs: 30 per compile at most, then the block grid
    (another 30) and the compile without the decompiler fixes, so a hopeless
    map takes up to 3 x 30 bsp runs.
+
+7. Possible problems in two decompiler rules (to check, not seen yet)
+   - Shared plane points (plane_points, shared_plane_points in src/map.cpp):
+     the points cached for a sloped plane were checked (if snapped to
+     integers) only against the first brush's face corners. Every later brush
+     on that plane reuses them unchecked. A tilt too small to move the first
+     face's corners by 0.01 grows with distance: a brush 2000 units away on
+     the same plane (germandock's rock brushes 1211-1222 share the points of
+     brush 1211) could be off by a unit or more, giving a tilted face, a
+     sliver or a gap. Fix: when reusing cached points, check the current
+     winding's corners are within 0.01 of the cached plane and compute the
+     brush's own points if not; or cache only unsnapped (exact) points. Then
+     compare drawn area and the triangulation failures before and after.
+   - T-junction rule (TJunctionRemover::collapse): a collapse that would make
+     a triangle thinner than SLIVER_HEIGHT is refused, so some vertices stay.
+     No visual change, but more terrain triangles and patches; maps near
+     MAX_MAP_DRAW_INDEXES / MAX_MAP_PATCHCOLLIDES could cross the limit
+     (mp_MSIA_ru stops at MAX_MAP_DRAW_INDEXES; not known if this rule is the
+     cause). Check: count terrain triangles / patches with and without the
+     rule on a few maps, and decompile mp_MSIA_ru with the rule off.
 
 
 How cell portals are rebuilt
