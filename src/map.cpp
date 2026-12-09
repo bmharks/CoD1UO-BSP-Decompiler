@@ -6266,8 +6266,38 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                     fprintf(target, tool ? "layer \"Brushes/Tools\"\n" : "layer \"Brushes\"\n");
                 }
 
-                for (size_t i = 0; i < side_materials.size(); i++)
+                // q3map takes a brush's contents from its first side. The original first side has the
+                // brush's material, but it may have been dropped (a redundant bound), leaving e.g.
+                // common/nodraw first, whose shader is "trans": the brush then no longer seals and
+                // the map leaks. So a side with the brush's material goes first, or else (for a
+                // structural brush) a caulk side.
+                size_t first = 0;
                 {
+                    const char *brush_material = material_name(bsp, bsp->array<Brush>(BRUSHES)[b].material_id);
+                    bool solid = is_structural(material_contents(bsp, bsp->array<Brush>(BRUSHES)[b].material_id));
+                    size_t caulk = side_materials.size();
+                    for (size_t i = 0; i < side_materials.size(); i++)
+                    {
+                        const char *name = side_hidden[i] ? "textures/common/caulk" : material_name(bsp, side_materials[i]);
+                        if (!strcmp(name, brush_material))
+                        {
+                            caulk = side_materials.size();
+                            first = i;
+                            break;
+                        }
+                        if (caulk == side_materials.size() && !strcmp(name, "textures/common/caulk"))
+                        {
+                            caulk = i;
+                        }
+                    }
+                    if (solid && caulk < side_materials.size())
+                    {
+                        first = caulk;
+                    }
+                }
+                for (size_t k = 0; k < side_materials.size(); k++)
+                {
+                    size_t i = k == 0 ? first : (k <= first ? k - 1 : k);
                     write_brush(target, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], side_hidden[i] ? "textures/common/caulk" : brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]), side_hidden[i] || side_textures[i].empty() ? NULL : &side_textures[i][0]);
                 }
 
