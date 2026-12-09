@@ -478,7 +478,10 @@ Two more repairs, for problem polygons the vertex lift cannot reach:
   gets the face of the smallest brush there moved, whatever its size. If the
   map then leaks (a moved brush sealed the map, as in maaloy), the last move
   is undone and that face is not moved again; a further leak undoes the move
-  before it.
+  before it. Only leaks the moves caused count: if the map leaked before any
+  move (nn_lfmjump was released leaking), the moves are kept. Each face is
+  moved at most once (a face moved again and again only moves the problem
+  polygon with it: nsz_harbor).
 - Other brush faces: if no face was moved that way, the smallest brush with a
   face whose plane holds the problem points (any plane) gets that face moved
   0.25 units in (nudge_brush_face; nn_lfmjump's pipes of rotated brushes).
@@ -487,10 +490,12 @@ Two more repairs, for problem polygons the vertex lift cannot reach:
 - Thin strips: if the points of a problem polygon on terrain lie within 1
   unit of one line, the terrain quads inside that band are removed
   (remove_thin_strip; such strips are hardly visible).
-- Stuck terrain: when lifting leaves the same problem polygon twice, the
-  smallest terrain quad with a triangle holding all its points is removed
-  (remove_problem_quad; normandy_farm: two edges of a fan a fraction of a
-  degree apart).
+- Stuck terrain: when lifting leaves the same problem polygon twice, or
+  there is no vertex left to lift there (each is lifted at most MAX_LIFTS
+  times), the smallest terrain quad with a triangle holding all its points
+  is removed (remove_problem_quad; normandy_farm: two edges of a fan a
+  fraction of a degree apart, the polygon between them is a line). Its patch
+  is written as single quads, so the rest stays as it was.
 - Block grid: when the repairs reach nothing, the map is compiled again
   with q3map's 1024 unit block grid, as the originals were (carentan_mg's sky
   ceiling: without the grid q3map merges its pieces across the whole map).
@@ -664,6 +669,36 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
      z_mp_thunderville_v2_r), and the 23 failing near a patch.
    Test: scratch one_bsp.sh-style loop (decompile + one q3map bsp run per map,
    about 10-60 s each).
+
+6. "triangulation failed!": state after the repairs of 2026-12-08 (71 maps)
+   Of the 71 maps that failed only on the triangulation, 59 compile with the
+   test script (33 before: the T-junction sliver fix in the decompiler and the
+   repairs above). 5 of them compile only without the decompiler fixes
+   (Big_House, normandy_farm_final, mp_maaloy_final, fort_oceane_night,
+   mp_baupte_d1): a fix breaks them, not found which. Some pay with visible
+   changes: mp_normandy_b1 needed the whole-map lift of every triangle
+   thinner than 1 unit (about 9300 vertices lifted 0.5 units). Still failing:
+   - Woodyville: a hub vertex at (-80 170 4) with 22 thin grass triangles
+     around it; the problem polygon (a line at x -76, y 169.6-169.7) lies
+     between two of its edges about 1 degree apart. Lifting moves the whole
+     fan; removing quads does not reach it; the block grid gives the same.
+   - nsz_harbor, rnr_subpen: "code bug" after the repairs (nsz_harbor: a large
+     brush top face at z 5.75 with a thin wedge; rnr_subpen: a seam at y
+     -720.5 to -721.75, z about -901, along x). Not analysed further.
+   - mp_pierrambo_hotel: "Degenerate triangle given to DeriveTextureVectors"
+     with ref pos (-261 494 -4): a corner of brush 2228, one of several
+     overlapping 1 unit thick foliage bush-wall brushes (masked foliage, very
+     long thin faces). Not a triangulation failure; no repair yet.
+   - mp_MSIA_ru: MAX_MAP_DRAW_INDEXES (the decompiled terrain has more, smaller
+     patches than the original; see to do item 4).
+   - mp_uo_marsh, mp_uo_marsh_v1_1, mp_uo_marsh_v1_1AWE: MAX_WINDINGS_PER_CELL
+     (with portals off the map is one cell; probably needs map_portals = 1).
+   - germandock compiles only through 5 brush face moves; its first problem
+     is a wall face cut by the BSP along the (extended) sloped planes of rock
+     brushes 1210-1222, whose planes differ by 0.05 units (as in the original).
+   Repairs still cost q3map runs: 30 per compile at most, then the block grid
+   (another 30) and the compile without the decompiler fixes, so a hopeless
+   map takes up to 3 x 30 bsp runs.
 
 
 How cell portals are rebuilt
