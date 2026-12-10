@@ -25,8 +25,11 @@ namespace
     const double FACE_EPSILON = 0.25;     // tolerance used when matching triangles to brush faces (draw vertices are rounded)
     const double FACE_PARALLEL = 0.9;     // min. |dot| of a draw triangle's normal and the brush face's (rounded vertices tilt it)
     const double SNAP_EPSILON = 0.01;     // brush points closer than this to an integer are snapped
-    const double SLIVER_FACE = 0.1;       // brush faces thinner than this are dropped (drop_sliver_faces)...
+    const double SLIVER_FACE = 0.25;      // brush faces thinner than this are dropped (drop_sliver_faces): q3map derives
+                                          // texture vectors from the triangle of the face's points, which must lie on the
+                                          // face; on a face this thin it is a line for q3map (dminus1_b4: 0.16 failed)...
     const double SLIVER_FACE_GROWTH = 0.5; // ...if the brush grows by at most this without them
+    const double DEGENERATE_GRID_TRIANGLE = 0.1; // a collision grid with a triangle thinner than this is not written (terrain_from_collision)
     const unsigned int MAX_PATCH_SIZE = 16;    // max. rows / columns of a decompiled terrain patch (the original maps use up to 15)
     const unsigned int MIN_GRID_QUADS = 4;     // smaller quad grids are written as strips (fewer patches overall)
     const unsigned int CONTENTS_NONCOLLIDING = 4; // patch contents flag: drawn, but no collision surface
@@ -171,6 +174,45 @@ namespace
     // face and rounded differ slightly, and the faces then overlap or leave a sliver along the
     // seam that q3map cannot triangulate. Cleared for each map.
     std::unordered_map<std::string, std::vector<Position> > shared_plane_points;
+    const double SHARED_POINTS_REACH = 0.05; // how far outside the face shared points may be (rounding)
+
+    // whether the shared points lie on the face (inside its winding, give or take
+    // SHARED_POINTS_REACH). q3map derives a face's texture vectors from the triangle of its three
+    // points and fails ("Degenerate triangle given to DeriveTextureVectors") when they are off the
+    // face: points of another brush far away on the same plane (a row of glass panes), or a large
+    // triangle around the face, did. Brushes meeting at a seam overlap there, so they still share.
+    bool shared_points_on_face(const std::vector<Position> &points, const Winding &winding)
+    {
+        if (winding.size() < 3)
+        {
+            return false;
+        }
+        Vector area(0, 0, 0);
+        for (size_t i = 1; i + 1 < winding.size(); i++)
+        {
+            area = area + cross(winding[i] - winding[0], winding[i + 1] - winding[0]);
+        }
+        double length = area.length();
+        if (length <= 0.0)
+        {
+            return false;
+        }
+        Vector normal = area / length;
+        for (size_t i = 0; i < points.size(); i++)
+        {
+            for (size_t e = 0; e < winding.size(); e++)
+            {
+                const Position &a = winding[e], &b = winding[(e + 1) % winding.size()];
+                double edge = (b - a).length();
+                // the distance of the point inside the edge's line (positive inside)
+                if (edge > 0.0 && dot(cross(b - a, points[i] - a), normal) / edge < -SHARED_POINTS_REACH)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
 
     std::string plane_key(const Normal &normal, double distance)
     {
@@ -187,7 +229,7 @@ namespace
         if (!axial)
         {
             std::unordered_map<std::string, std::vector<Position> >::const_iterator it = shared_plane_points.find(plane_key(plane.normal, plane.distance));
-            if (it != shared_plane_points.end())
+            if (it != shared_plane_points.end() && shared_points_on_face(it->second, winding))
             {
                 points[0] = it->second[0];
                 points[1] = it->second[1];
@@ -195,7 +237,7 @@ namespace
                 return true;
             }
             it = shared_plane_points.find(plane_key(plane.normal * -1.0, -plane.distance));
-            if (it != shared_plane_points.end())
+            if (it != shared_plane_points.end() && shared_points_on_face(it->second, winding))
             {
                 points[0] = it->second[2];
                 points[1] = it->second[1];
@@ -349,6 +391,42 @@ namespace
             }
         }
 
+        // the slivers are dropped first, all of them, and the faces then computed from the sides
+        // left: a bevel touching the brush only along an edge becomes a face where a dropped
+        // sliver leaves room. Looked at before the drop, it was left out and the brush left open
+        // (mp_desert_stormc2's door strip, brush 499: "node with unbounded volume" in q3map)
+        if (drop_slivers)
+        {
+            for (size_t i = 0; i < planes.size(); i++)
+            {
+                if (!keep[i])
+                {
+                    continue;
+                }
+                Winding winding = base_winding(planes[i].normal, planes[i].distance);
+                for (size_t j = 0; j < planes.size() && !winding.empty(); j++)
+                {
+                    if (j != i && keep[j])
+                    {
+                        clip_winding(winding, planes[j].normal, planes[j].distance);
+                    }
+                }
+                if (winding.size() < 3 || winding_area(winding) < 0.01)
+                {
+                    continue;
+                }
+                double longest = 0.0;
+                for (size_t k = 0; k < winding.size(); k++)
+                {
+                    longest = std::max(longest, (winding[(k + 1) % winding.size()] - winding[k]).length());
+                }
+                if (longest > 0.0 && winding_area(winding) / longest < SLIVER_FACE && growth_without(planes, keep, i) <= SLIVER_FACE_GROWTH)
+                {
+                    keep[i] = false; // the faces after this one are computed without it, like q3map will
+                }
+            }
+        }
+
         unsigned int dropped = 0;
         for (size_t i = 0; i < planes.size(); i++)
         {
@@ -372,21 +450,6 @@ namespace
             {
                 dropped++;
                 continue;
-            }
-
-            if (drop_slivers)
-            {
-                double longest = 0.0;
-                for (size_t k = 0; k < winding.size(); k++)
-                {
-                    longest = std::max(longest, (winding[(k + 1) % winding.size()] - winding[k]).length());
-                }
-                if (longest > 0.0 && winding_area(winding) / longest < SLIVER_FACE && growth_without(planes, keep, i) <= SLIVER_FACE_GROWTH)
-                {
-                    keep[i] = false; // the faces after this one are computed without it, like q3map will
-                    dropped++;
-                    continue;
-                }
             }
 
             // q3map rejects two sides on the same plane ("duplicate plane"), compare the planes it will see
@@ -4201,7 +4264,7 @@ namespace
 
                 std::vector<std::vector<unsigned int> > rows;
                 std::vector<std::vector<bool> > turned;
-                if (!grid_layout(patch.width, list, rows, turned) || !add_grid(bsp, patch.material_id, points, rows, turned))
+                if (!grid_layout(patch.width, list, rows, turned) || degenerate_cell(points, rows) || !add_grid(bsp, patch.material_id, points, rows, turned))
                 {
                     rejected++;
                 }
@@ -4209,6 +4272,33 @@ namespace
         }
 
     private:
+        // whether a cell of the grid gives a triangle that is a line, split along either diagonal
+        // (mp_porto_b1: a gable wall whose base has a vertex in its middle). The original compile
+        // left that triangle out of the draw surfaces and the collision; written as a grid,
+        // this q3map stops on it ("Degenerate triangle given to DeriveTextureVectors"). The draw
+        // triangles are written for such a patch instead
+        static bool degenerate_cell(const std::vector<Position> &points, const std::vector<std::vector<unsigned int> > &rows)
+        {
+            for (size_t r = 0; r + 1 < rows.size(); r++)
+            {
+                for (size_t c = 0; c + 1 < rows[r].size() && c + 1 < rows[r + 1].size(); c++)
+                {
+                    const Position &a = points[rows[r][c]], &b = points[rows[r][c + 1]], &d = points[rows[r + 1][c]], &e = points[rows[r + 1][c + 1]];
+                    const Position *triangles[4][3] = { { &a, &b, &e }, { &a, &e, &d }, { &a, &b, &d }, { &b, &e, &d } };
+                    for (int t = 0; t < 4; t++)
+                    {
+                        const Position &p = *triangles[t][0], &q = *triangles[t][1], &o = *triangles[t][2];
+                        double longest = std::max((q - p).length(), std::max((o - q).length(), (p - o).length()));
+                        if (longest <= 0.0 || cross(q - p, o - p).length() / longest < DEGENERATE_GRID_TRIANGLE)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
         struct DrawTriangle
         {
             unsigned int soup;
@@ -5874,6 +5964,50 @@ namespace
     // no solid brush fills, a caulk prism is put behind the triangle: extruded straight down (or
     // up) for floors and ceilings, so neighbouring prisms share their side planes, else along the
     // triangle's normal.
+    // the convex quad of two triangles that share an edge and lie in one plane, or an empty winding
+    Winding join_triangles(const Winding &first, const Winding &second, const Normal &normal)
+    {
+        for (int k = 0; k < 3; k++)
+        {
+            const Position &a = first[k], &b = first[(k + 1) % 3];
+            int ia = -1, ib = -1;
+            for (int m = 0; m < 3; m++)
+            {
+                if ((second[m] - a).length() < 0.01) ia = m;
+                if ((second[m] - b).length() < 0.01) ib = m;
+            }
+            if (ia < 0 || ib < 0 || ia == ib)
+            {
+                continue;
+            }
+            const Position &d = second[3 - ia - ib];
+            if (fabs(dot(normal, d - a)) > 0.01)
+            {
+                return Winding();
+            }
+            Winding quad;
+            quad.push_back(a);
+            quad.push_back(d);
+            quad.push_back(b);
+            quad.push_back(first[(k + 2) % 3]);
+            // strictly convex: every corner turns the same way, none is straight
+            int turn = 0;
+            for (int v = 0; v < 4; v++)
+            {
+                Vector e1 = quad[(v + 1) % 4] - quad[v], e2 = quad[(v + 2) % 4] - quad[(v + 1) % 4];
+                double sine = dot(cross(e1, e2), normal) / std::max(e1.length() * e2.length(), 1e-9);
+                int this_turn = sine > 1e-3 ? 1 : (sine < -1e-3 ? -1 : 0);
+                if (this_turn == 0 || (turn && this_turn != turn))
+                {
+                    return Winding();
+                }
+                turn = this_turn;
+            }
+            return quad;
+        }
+        return Winding();
+    }
+
     unsigned int write_sealing_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, const Model &model, const std::vector<SolidBrush> &solids, unsigned int &brush_i)
     {
         if (!bsp->size(NODES) || !bsp->size(LEAVES) || !bsp->size(PLANES) || !bsp->size(DRAWVERTICES) || !bsp->size(DRAWINDICES))
@@ -5900,6 +6034,8 @@ namespace
             {
                 continue;
             }
+            std::vector<Winding> triangles;
+            std::vector<Normal> normals;
             for (unsigned int i = 0; i < soup.triangle_length / 3; i++)
             {
                 unsigned int t = (soup.triangle_offset / 3) + i;
@@ -5907,27 +6043,73 @@ namespace
                 {
                     break;
                 }
-                Position p[3];
-                bool valid = true;
-                for (int v = 0; v < 3 && valid; v++)
+                Winding triangle;
+                for (int v = 0; v < 3; v++)
                 {
                     unsigned int index = soup.vertex_offset + indices[t].vertex[v];
-                    valid = index < vertex_count;
-                    if (valid)
+                    if (index < vertex_count)
                     {
-                        p[v] = vertex_position(vertices[index]);
+                        triangle.push_back(vertex_position(vertices[index]));
                     }
                 }
-                Normal normal = valid ? cross(p[1] - p[0], p[2] - p[0]) : Normal(0, 0, 0);
-                if (!valid || normal.length() < 1e-3)
+                if (triangle.size() < 3)
                 {
                     continue;
                 }
-                normal = normal / normal.length();
+                Normal normal = cross(triangle[1] - triangle[0], triangle[2] - triangle[0]);
+                if (normal.length() < 1e-3)
+                {
+                    continue;
+                }
+                triangles.push_back(triangle);
+                normals.push_back(normal / normal.length());
+            }
+            // two triangles sharing an edge in one plane that make a convex quad are one prism: the
+            // prisms of the two, each grown past their common edge, leave thin wedges along it
+            // that q3map drops as tiny brush fragments (Storage_Facility leaked through them)
+            std::vector<Winding> polygons;
+            std::vector<Normal> polygon_normals;
+            std::vector<bool> used(triangles.size(), false);
+            for (size_t t = 0; t < triangles.size(); t++)
+            {
+                if (used[t])
+                {
+                    continue;
+                }
+                used[t] = true;
+                Winding polygon = triangles[t];
+                for (size_t o = t + 1; o < triangles.size(); o++)
+                {
+                    if (!used[o] && dot(normals[t], normals[o]) > 0.9999)
+                    {
+                        Winding quad = join_triangles(triangles[t], triangles[o], normals[t]);
+                        if (!quad.empty())
+                        {
+                            polygon = quad;
+                            used[o] = true;
+                            break;
+                        }
+                    }
+                }
+                polygons.push_back(polygon);
+                polygon_normals.push_back(normals[t]);
+            }
 
-                // the solid brushes near the triangle
+            for (size_t g = 0; g < polygons.size(); g++)
+            {
+                Winding p = polygons[g];
+                const Normal normal = polygon_normals[g];
+                const size_t count = p.size();
+                Position middle(0, 0, 0);
+                for (size_t v = 0; v < count; v++)
+                {
+                    middle += p[v];
+                }
+                middle = middle / (double) count;
+
+                // the solid brushes near the polygon
                 Position mins = p[0], maxs = p[0];
-                for (int v = 1; v < 3; v++)
+                for (size_t v = 1; v < count; v++)
                 {
                     mins = Position(std::min(mins.x, p[v].x), std::min(mins.y, p[v].y), std::min(mins.z, p[v].z));
                     maxs = Position(std::max(maxs.x, p[v].x), std::max(maxs.y, p[v].y), std::max(maxs.z, p[v].z));
@@ -5943,30 +6125,34 @@ namespace
                     }
                 }
 
-                // the triangle, moved just behind either side, less what the brushes there fill;
+                // the edges' outward directions in the plane
+                std::vector<Normal> out(count);
+                for (size_t e = 0; e < count; e++)
+                {
+                    out[e] = cross(p[(e + 1) % count] - p[e], normal);
+                    out[e] = out[e] / out[e].length();
+                    if (dot(out[e], middle - p[e]) > 0.0)
+                    {
+                        out[e] = out[e] * -1.0;
+                    }
+                }
+
+                // the polygon, moved just behind either side, less what the brushes there fill;
                 // the pieces left decide (a gap between brushes may be only a few units wide)
                 int side = 0; // +1: open in front of the normal, -1: open behind it
                 for (int sign = 1; sign >= -1 && !side; sign -= 2)
                 {
                     Winding start;
-                    for (int v = 0; v < 3; v++)
+                    for (size_t v = 0; v < count; v++)
                     {
                         start.push_back(p[v] - normal * (OFFSET * sign));
                     }
                     // kept INSET inside its edges: moved off a slanted face, a corner would reach past
                     // the bounds of the brush behind it
-                    Position middle = (start[0] + start[1] + start[2]) / 3.0;
-                    for (int e = 0; e < 3 && start.size() >= 3; e++)
+                    for (size_t e = 0; e < count && start.size() >= 3; e++)
                     {
-                        Normal out = cross(p[(e + 1) % 3] - p[e], normal);
-                        out = out / out.length();
-                        double distance = dot(out, p[e] - normal * (OFFSET * sign));
-                        if (dot(out, middle) > distance)
-                        {
-                            out = out * -1.0;
-                            distance = -distance;
-                        }
-                        start = clip_winding(start, out, distance - INSET, false);
+                        double distance = dot(out[e], p[e] - normal * (OFFSET * sign));
+                        start = clip_winding(start, out[e], distance - INSET, false);
                     }
                     if (start.size() < 3)
                     {
@@ -6019,25 +6205,14 @@ namespace
                     continue;
                 }
 
-                // the prism: the triangle on the open side, grown by EXPAND in its plane so the prisms
-                // of neighbouring triangles overlap (the tip of a triangle between two sealed ones
+                // the prism: the polygon on the open side, grown by EXPAND in its plane so the prisms
+                // of neighbouring polygons overlap (the tip of a triangle between two sealed ones
                 // can be the only gap left), extruded into the solid side
                 {
-                    Position grown[3];
-                    Position middle = (p[0] + p[1] + p[2]) / 3.0;
-                    Normal out[3];
-                    for (int e = 0; e < 3; e++)
+                    Winding grown(count);
+                    for (size_t v = 0; v < count; v++)
                     {
-                        out[e] = cross(p[(e + 1) % 3] - p[e], normal);
-                        out[e] = out[e] / out[e].length();
-                        if (dot(out[e], middle - p[e]) > 0.0)
-                        {
-                            out[e] = out[e] * -1.0;
-                        }
-                    }
-                    for (int v = 0; v < 3; v++)
-                    {
-                        const Normal &a = out[(v + 2) % 3], &b = out[v]; // the edges ending and starting at v
+                        const Normal &a = out[(v + count - 1) % count], &b = out[v]; // the edges ending and starting at v
                         double scale = EXPAND / std::max(1.0 + dot(a, b), 1e-6);
                         Normal move = (a + b) * scale;
                         if (move.length() > MAX_SPIKE)
@@ -6046,15 +6221,17 @@ namespace
                         }
                         grown[v] = p[v] + move;
                     }
-                    for (int v = 0; v < 3; v++)
-                    {
-                        p[v] = grown[v];
-                    }
+                    p = grown;
                 }
                 Normal open = normal * (double) side;
                 bool vertical = fabs(open.z) >= 0.5;
                 Normal extrude = vertical ? Normal(0.0, 0.0, open.z > 0.0 ? -1.0 : 1.0) : open * -1.0;
-                Position center = (p[0] + p[1] + p[2]) / 3.0;
+                Position center(0, 0, 0);
+                for (size_t v = 0; v < count; v++)
+                {
+                    center += p[v];
+                }
+                center = center / (double) count;
                 double depth = DEPTHS[sizeof(DEPTHS) / sizeof(DEPTHS[0]) - 1];
                 for (size_t d = 0; d < sizeof(DEPTHS) / sizeof(DEPTHS[0]); d++)
                 {
@@ -6064,30 +6241,30 @@ namespace
                         break;
                     }
                 }
-                Position bottom[3];
-                if (vertical)
+                Winding bottom(count);
+                double low = p[0].z, high = p[0].z;
+                for (size_t v = 1; v < count; v++)
                 {
-                    double z = extrude.z < 0.0 ? std::min(p[0].z, std::min(p[1].z, p[2].z)) - depth : std::max(p[0].z, std::max(p[1].z, p[2].z)) + depth;
-                    for (int v = 0; v < 3; v++)
-                    {
-                        bottom[v] = Position(p[v].x, p[v].y, floor(z + 0.5));
-                    }
+                    low = std::min(low, p[v].z);
+                    high = std::max(high, p[v].z);
                 }
-                else
+                for (size_t v = 0; v < count; v++)
                 {
-                    for (int v = 0; v < 3; v++)
-                    {
-                        bottom[v] = p[v] + extrude * depth;
-                    }
+                    bottom[v] = vertical ? Position(p[v].x, p[v].y, floor((extrude.z < 0.0 ? low - depth : high + depth) + 0.5)) : p[v] + extrude * depth;
                 }
-                Position inside = (p[0] + p[1] + p[2] + bottom[0] + bottom[1] + bottom[2]) / 6.0;
+                Position inside(0, 0, 0);
+                for (size_t v = 0; v < count; v++)
+                {
+                    inside += p[v] + bottom[v];
+                }
+                inside = inside / (2.0 * count);
 
                 fprintf(output, "// brush %u\n{\n", brush_i++);
                 write_sealing_face(output, p[0], p[1], p[2], inside, settings);
                 write_sealing_face(output, bottom[0], bottom[1], bottom[2], inside, settings);
-                for (int v = 0; v < 3; v++)
+                for (size_t v = 0; v < count; v++)
                 {
-                    write_sealing_face(output, p[v], p[(v + 1) % 3], bottom[v], inside, settings);
+                    write_sealing_face(output, p[v], p[(v + 1) % count], bottom[v], inside, settings);
                 }
                 fprintf(output, "}\n");
                 written++;

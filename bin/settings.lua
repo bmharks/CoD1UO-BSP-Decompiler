@@ -30,7 +30,7 @@ map_portals = 0			-- CoD1: 1 rebuilds the cell portal brushes (common/portal), s
 						-- map has cells like the original (better in-game performance); q3map then
 						-- aborts on some maps (mp_bocage, mp_neuville, trainstation). See readme.txt
 
-drop_sliver_faces = 1	-- 1 drops brush faces thinner than 0.1 units when the brush grows by at most
+drop_sliver_faces = 1	-- 1 drops brush faces thinner than 0.25 units when the brush grows by at most
 						-- 0.5 units without them (q3map gets a line from their rounded points)
 
 seal_like_original = 1	-- CoD1: 1 puts caulk brushes behind surfaces that sealed the original map without a

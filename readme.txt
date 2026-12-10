@@ -134,7 +134,25 @@ Several problems in the generated .map, each one fatal for q3map:
   line: q3map stops with "Degenerate triangle given to DeriveTextureVectors"
   (Alpenrod_2_UO, La_Breche_ru, Les_Ouillers). Such a face is dropped when
   the brush grows by at most 0.5 units without it (drop_sliver_faces in
-  settings.lua, brush_faces in src/map.cpp).
+  settings.lua, brush_faces in src/map.cpp). Raised to 0.25 units on
+  2026-12-09: dminus1_b4 failed on a face 0.16 units thick.
+
+- q3map derives a face's texture vectors from the triangle of the face's
+  three points (the "ref pos" it prints is the first point), and that
+  triangle must lie on the face itself, not only on its plane: points off
+  the face give "Degenerate triangle given to DeriveTextureVectors". Found
+  2026-12-09: a large triangle around each face's center made russian_dojo
+  and mp_stachanov fail, a small one inside the face compiled. So the shared
+  plane points of a seam (shared_plane_points) are reused only by a face
+  they lie on (shared_points_on_face). Before, a brush reused the points of
+  any brush on the same plane, even 430 units away (russian_dojo's row of
+  glass panes). This fixed russian_dojo, mp_stachanov,
+  REV_SaintPeterburgSeaport (gets past bsp; vis then fails, see the leaf
+  failures) and mp_pierrambo_hotel (to do item 6). The points can therefore
+  not be chosen freely for precision (a large triangle on the exact plane),
+  and recovering the mapper's whole-number points from the float planes is
+  ambiguous for all but small normals (37 of 113 sloped planes in
+  dminus1_b4, 0 of 6 in russian_dojo).
 
 - Rounded draw vertices can make several copies of one source point, up to
   0.5 units apart, with thin triangles between them (Big_House: a fan hub at
@@ -649,6 +667,30 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
    If the original has no vis (lump 28 empty or 1 cluster), the script should
    also accept these as "no vis, like the original": check whether it does
    when the failure is LoadPortals rather than a vis error.
+   d. FIXED (2026-12-09), the two new leaks of the batch run of 2026-12-09:
+      - Storage_Facility: the sealing brushes of the two triangles of one
+        quad, each grown 1 unit past their common diagonal, overlap in a thin
+        strip; q3map drops the tiny brush fragments at its ends (it discards
+        fragments of almost no volume when it splits brushes) and leaked
+        through the wall there. Two triangles of a soup that share an edge
+        in one plane and make a convex quad now get one prism
+        (join_triangles, write_sealing_brushes). 3 sealing brushes instead
+        of 5. A box over each pair compiled as well; removing one of each
+        pair did too.
+      - mp_desert_stormc2: no entities at all in the .map, so q3map had
+        nothing to flood from ("leaked" with no .lin file). Its entity lump
+        ends lines with a bare "\r"; Lump<Entity>::read (BSP/src/bsp.cpp)
+        split only on "\n". Now "\r", "\n" and "\r\n" end a line. Every
+        build back to 2026-12-08 leaked on it.
+      Sealing maps (vaddhe_b, bleicherode_beta, mp_wreckb1, Levante) still
+      compile; the 27 stock maps still get no sealing brushes.
+   e. drop_sliver_faces dropped sides in order, and the axial sides come
+      first: a bevel touching the brush only along an edge was left out (no
+      area) before a later sliver side was dropped, and the growth check
+      still counted the bevel as bounding the brush. mp_desert_stormc2's
+      door strip (brush 499, a 0.19 unit thick prism) was written open and
+      q3map printed 106 "node with unbounded volume" warnings. Slivers are
+      now all dropped first, then the faces computed from what is left.
 
 4. Small ones
    a. FIXED (2026-12-09). mp_st_come_dumont: two key/value pairs joined on
@@ -724,9 +766,9 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
 6. "triangulation failed!": state after the repairs of 2026-12-08 (71 maps)
    Of the 71 maps that failed only on the triangulation, 59 compile with the
    test script (33 before: the T-junction sliver fix in the decompiler and the
-   repairs above). 5 of them compile only without the decompiler fixes
-   (Big_House, normandy_farm_final, mp_maaloy_final, fort_oceane_night,
-   mp_baupte_d1): a fix breaks them, not found which. Some pay with visible
+   repairs above). 5 of them compiled only without the decompiler fixes
+   (see "Maps that compile only without the decompiler fixes" below for the
+   state of 2026-12-09). Some pay with visible
    changes: mp_normandy_b1 needed the whole-map lift of every triangle
    thinner than 1 unit (about 9300 vertices lifted 0.5 units). Still failing:
    - Woodyville: a hub vertex at (-80 170 4) with 22 thin grass triangles
@@ -751,8 +793,42 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
    (another 30) and the compile without the decompiler fixes, so a hopeless
    map takes up to 3 x 30 bsp runs.
 
+7a. Maps that compile only without the decompiler fixes (2026-12-09)
+   19 maps in the batch run of 2026-12-09 passed only through the script's
+   retry with all fixes off ("ONLY WITHOUT THE DECOMPILER FIXES" in
+   passed.log; of the earlier 5, only mp_maaloy_final is still among them).
+   Each was compiled (bsp step) with the fixes on, then with one fix off at a time:
+   - MAX_WINDINGS_PER_CELL (6): Brooklyn, mp_uo_marsh, mp_uo_marsh_v1_1,
+     mp_uo_marsh_v1_1AWE, mp_16_omladinska, mp_Plaszow. terrain_from_collision
+     pushes Brooklyn over the limit, but the cause is the map being one cell
+     with portals off: with map_portals = 1 Brooklyn compiles and the marsh
+     maps get past it (to a triangulation failure). mp_16_omladinska (20
+     cells, no portals in the original) and mp_Plaszow (4 cells) stay over:
+     the decompiled terrain and curves give more windings than the original.
+   - approximate_curves: mp_p4trOl, winterambush_ru, Bahnhof (also passes
+     with caulk_hidden_faces off). Curve fitting (to do item 5).
+   - terrain_from_collision: mp_porto_b1, FIXED: a collision grid whose
+     cell gives a triangle that is a line (a gable wall with a vertex in the
+     middle of its base); the original compile left it out of the draw
+     surfaces and the collision, this q3map stops on it ("Degenerate
+     triangle"). Such grids (a cell with a triangle thinner than
+     DEGENERATE_GRID_TRIANGLE for either diagonal) are written as draw
+     triangles instead (degenerate_cell, src/map.cpp); 41 of 755 in
+     mp_porto_b1. dminus1_b4 then compiles without its 2 terrain lifts.
+     debrecen_d: MAX_MAP_DRAW_INDEXES; the original has 514614 indexes, 2 %
+     under the limit, and the full grids are larger than the original's
+     simplified draw surfaces. Not a fix bug.
+   - V2: passes only with several fixes off (not narrowed down).
+   - mp_Camelot, fortyville_ru, mp_maaloy_final: fail the bsp step with the
+     fixes off too; there the script's triangulation repairs succeeded, with
+     the fixes on they did not. NN_LFMjump leaks either way.
+   - Tank_Assualt_lmbo, cs_bridge (hang), La_Breche_v1.1: not checked.
+
 7. Possible problems in two decompiler rules (to check, not seen yet)
-   - Shared plane points (plane_points, shared_plane_points in src/map.cpp):
+   - Shared plane points: now reused only by faces they lie on (see
+     "q3map derives a face's texture vectors" above), which also limits
+     the far-away case below. The old note:
+     (plane_points, shared_plane_points in src/map.cpp):
      the points cached for a sloped plane were checked (if snapped to
      integers) only against the first brush's face corners. Every later brush
      on that plane reuses them unchecked. A tilt too small to move the first

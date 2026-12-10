@@ -459,7 +459,8 @@ namespace BSP
         size_t position = 0;
         while (position < text.size())
         {
-            size_t end = text.find('\n', position);
+            // lines end with "\n", "\r\n" or a bare "\r" (mp_desert_stormc2: the whole lump)
+            size_t end = text.find_first_of("\r\n", position);
             if (end == std::string::npos)
             {
                 end = text.size();
