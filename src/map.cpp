@@ -1090,12 +1090,10 @@ namespace
     class CurveSet
     {
     public:
-        static const double EPS;        // max. distance of a draw vertex to the curve to be fitted
         static const double TJUNCTION;  // max. distance of other vertices of its triangles (q3map adds
                                         // the vertices of surfaces that touch it to its edges)
         static const double TOLERANCE_ST;
-        static const double GRID_SNAP;
-        static const double PREDICTION;
+        static const double TWIST, BEND; // squared weights of the regularisation (see solve)
         static const double APPROXIMATE_ST;     // max. texture coordinate error of an approximate fit
         static const double APPROXIMATE_COLOUR; // max. colour error of an approximate fit // max. distance of an unconnected piece's texture coordinates to the fit  // max. snap of the parameters of a tessellation vertex
         static const double TOLERANCE_COLOUR;
@@ -1162,6 +1160,43 @@ namespace
                 *dv = b;
             }
             return p;
+        }
+
+        // The compiler stores draw vertex positions rounded to 1/4 unit (every coordinate of the
+        // curve vertices of Brooklyn is a multiple of 0.25), up to 0.22 units off the curve. A
+        // tessellation vertex is therefore found exactly: the tessellation step (1/16 of a block)
+        // near the located parameters whose curve point, rounded the same way, is the vertex.
+        // Returns false if there is none (a vertex the compiler added on a triangle edge where
+        // something cut the curve, or a tessellation that is not a power of two).
+        static bool rounded_parameters(const Curve &curve, double raw_u, double raw_v, const Position &position, double &u, double &v)
+        {
+            const double STEP = 1.0 / 16.0;
+            double nu = (curve.width - 1) / 2, nv = (curve.height - 1) / 2;
+            double best = 1e30;
+            for (int a = -2; a <= 2; a++)
+            {
+                for (int b = -2; b <= 2; b++)
+                {
+                    double cu = floor(raw_u / STEP + 0.5) * STEP + a * STEP, cv = floor(raw_v / STEP + 0.5) * STEP + b * STEP;
+                    if (cu < -1e-9 || cv < -1e-9 || cu > nu + 1e-9 || cv > nv + 1e-9)
+                    {
+                        continue;
+                    }
+                    Position p = point(curve, cu, cv);
+                    if (fabs(floor(p.x * 4.0 + 0.5) / 4.0 - position.x) < 1e-3 && fabs(floor(p.y * 4.0 + 0.5) / 4.0 - position.y) < 1e-3 &&
+                        fabs(floor(p.z * 4.0 + 0.5) / 4.0 - position.z) < 1e-3)
+                    {
+                        double distance = fabs(cu - raw_u) + fabs(cv - raw_v);
+                        if (distance < best)
+                        {
+                            best = distance;
+                            u = cu;
+                            v = cv;
+                        }
+                    }
+                }
+            }
+            return best < 1e30;
         }
 
         // the (u, v) parameters at which the curve passes through a point; several where the
@@ -1252,25 +1287,20 @@ namespace
             }
         }
 
-        static double snap(double parameter)
-        {
-            double snapped = floor(parameter * 16.0 + 0.5) / 16.0;
-            return (fabs(snapped - parameter) < 0.02) ? snapped : parameter;
-        }
-
         struct Sample
         {
-            double u, v;           // snapped to the tessellation (see snap)
+            double u, v;           // the parameters of the vertex
             double raw_u, raw_v;   // as located
             Position position;
             double value[CHANNELS];
+            bool tessellated;      // see on_grid
 
-            // at a tessellation vertex: the parameters needed (almost) no snapping. The compiler
-            // also adds vertices where brushes cut the curve; their parameters are anywhere, and
-            // snapping them to the nearest tessellation step puts their values in the wrong place.
+            // a vertex of the tessellation, at its exact parameters (see rounded_parameters). The
+            // compiler also adds vertices where brushes cut the curve, on the straight edges of
+            // the triangles: off the curve, with the values interpolated along the edge.
             bool on_grid() const
             {
-                return fabs(u - raw_u) < GRID_SNAP && fabs(v - raw_v) < GRID_SNAP;
+                return tessellated;
             }
         };
 
@@ -1301,7 +1331,6 @@ namespace
             // texture coordinates usually follow the rows and columns separately (s along one,
             // t along the other): no twist. Weaker, each point is pulled to the middle of its
             // neighbours, which decides what the twist leaves open (a column without vertices).
-            const double TWIST = 1e-6, BEND = 1e-9; // squared weights
             for (unsigned int y = 0; y < curve.height; y++)
             {
                 for (unsigned int x = 0; x < curve.width; x++)
@@ -1420,35 +1449,182 @@ namespace
         }
 
         // the fit reproduces the vertices; with range, it also stays within their values
-        // the whole-texture shift of a piece's texture coordinates to the fitted values; false if
-        // a vertex is further than PREDICTION from them after the shift
-        static bool predicted_shift(const Curve &curve, const std::vector<double> &values, const std::vector<Sample> &added, double shift[2])
+        // the value of what solve minimises, for one channel
+        static double objective(const Curve &curve, const std::vector<Sample> &samples, const std::vector<double> &values, int c)
         {
-            if (added.empty() || values.empty())
+            double sum = 0.0;
+            for (size_t s = 0; s < samples.size(); s++)
             {
-                return false;
+                double out[CHANNELS];
+                evaluate(curve, values, samples[s].u, samples[s].v, out);
+                sum += (out[c] - samples[s].value[c]) * (out[c] - samples[s].value[c]);
             }
+            unsigned int w = curve.width;
+            for (unsigned int y = 0; y < curve.height; y++)
+            {
+                for (unsigned int x = 0; x < w; x++)
+                {
+                    double value = values[(y * w + x) * CHANNELS + c];
+                    if (x + 1 < w && y + 1 < curve.height)
+                    {
+                        double twist = value - values[(y * w + x + 1) * CHANNELS + c] - values[((y + 1) * w + x) * CHANNELS + c] + values[((y + 1) * w + x + 1) * CHANNELS + c];
+                        sum += TWIST * twist * twist;
+                    }
+                    if (x >= 1 && x + 1 < w)
+                    {
+                        double bend = value - 0.5 * (values[(y * w + x - 1) * CHANNELS + c] + values[(y * w + x + 1) * CHANNELS + c]);
+                        sum += BEND * bend * bend;
+                    }
+                    if (y >= 1 && y + 1 < curve.height)
+                    {
+                        double bend = value - 0.5 * (values[((y - 1) * w + x) * CHANNELS + c] + values[((y + 1) * w + x) * CHANNELS + c]);
+                        sum += BEND * bend * bend;
+                    }
+                    sum += 1e-13 * value * value;
+                }
+            }
+            return sum;
+        }
+
+        // the whole-texture shift of a piece that shares no vertex with the ones fitted so far
+        // (the compiler cut the curve apart, or left parts out): the one that fits them together
+        // best. The minimum of the fit is a quadratic function of the shift, so three fits find
+        // it; where the vertices leave it open (the piece is in other bezier blocks), the
+        // regularisation decides, which joins the texture coordinates smoothly.
+        static void joining_shift(const Curve &curve, const std::vector<Sample> &samples, const std::vector<Sample> &added, double shift[2])
+        {
+            std::vector<double> values;
+            solve(curve, samples, values);
+            double base[2] = { 0, 0 };
             for (int c = 0; c < 2; c++)
             {
-                std::vector<double> difference;
-                double sum = 0.0;
                 for (size_t i = 0; i < added.size(); i++)
                 {
                     double out[CHANNELS];
                     evaluate(curve, values, added[i].u, added[i].v, out);
-                    difference.push_back(added[i].value[c] - out[c]);
-                    sum += difference.back();
+                    base[c] += added[i].value[c] - out[c];
                 }
-                shift[c] = floor(sum / difference.size() + 0.5);
-                for (size_t i = 0; i < difference.size(); i++)
+                base[c] = floor(base[c] / added.size() + 0.5);
+            }
+            double energy[3][2];
+            for (int k = 0; k < 3; k++)
+            {
+                std::vector<Sample> combined(samples);
+                for (size_t i = 0; i < added.size(); i++)
                 {
-                    if (fabs(difference[i] - shift[c]) > PREDICTION)
+                    combined.push_back(added[i]);
+                    for (int c = 0; c < 2; c++)
                     {
-                        return false;
+                        combined.back().value[c] -= base[c] + k - 1;
                     }
                 }
+                solve(curve, combined, values);
+                for (int c = 0; c < 2; c++)
+                {
+                    energy[k][c] = objective(curve, combined, values, c);
+                }
             }
-            return true;
+            for (int c = 0; c < 2; c++)
+            {
+                // (where the curvature drowns in the rounding errors of the energies, the
+                // prediction stays)
+                double curvature = energy[0][c] - 2 * energy[1][c] + energy[2][c];
+                double offset = (curvature > 1e-9 * energy[1][c]) ? 0.5 * (energy[0][c] - energy[2][c]) / curvature : 0.0;
+                shift[c] = base[c] + floor(offset + 0.5);
+            }
+        }
+
+        // the compiler shifts the texture coordinates of each surface by whole textures; the
+        // pieces are joined from the largest outwards, each shifted to the ones joined so far by
+        // a vertex they share. A piece that shares no vertex with them (the compiler cut the curve
+        // apart, or left parts out) is joined by joining_shift, the largest first. A piece that
+        // does not fit (within the tolerances) is left out, and rejected is set.
+        static void join(const Curve &curve, const std::vector<std::pair<unsigned int, std::vector<Sample> > > &pieces, double tolerance_st, double tolerance_colour,
+                         std::vector<Sample> &samples, std::vector<unsigned int> &accepted, bool &rejected)
+        {
+            std::vector<bool> done(pieces.size(), false);
+            bool progress = true, unshared = true;
+            while (progress)
+            {
+                progress = false;
+                size_t largest = pieces.size();
+                for (size_t pi = 0; unshared && pi < pieces.size(); pi++)
+                {
+                    if (!done[pi] && (largest == pieces.size() || pieces[pi].second.size() > pieces[largest].second.size()))
+                    {
+                        largest = pi;
+                    }
+                }
+                for (size_t pi = 0; pi < pieces.size(); pi++)
+                {
+                    if (done[pi] || (unshared && pi != largest))
+                    {
+                        continue;
+                    }
+                    std::vector<Sample> added = pieces[pi].second;
+                    if (added.empty())
+                    {
+                        // only vertices of brush cuts: nothing to fit
+                        done[pi] = true;
+                        progress = true;
+                        accepted.push_back(pieces[pi].first);
+                        continue;
+                    }
+                    double shift[2] = { 0, 0 };
+                    bool shared = samples.empty();
+                    for (size_t i = 0; i < added.size() && !shared; i++)
+                    {
+                        for (size_t j = 0; j < samples.size(); j++)
+                        {
+                            // the same vertex (not the other side of the seam of a closed curve)
+                            if ((added[i].position - samples[j].position).length() < 0.01 && fabs(added[i].u - samples[j].u) + fabs(added[i].v - samples[j].v) < 0.1)
+                            {
+                                shift[0] = floor(added[i].value[0] - samples[j].value[0] + 0.5);
+                                shift[1] = floor(added[i].value[1] - samples[j].value[1] + 0.5);
+                                shared = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!shared && unshared)
+                    {
+                        joining_shift(curve, samples, added, shift);
+                        shared = true;
+                    }
+                    if (!shared)
+                    {
+                        continue;
+                    }
+                    for (size_t i = 0; i < added.size(); i++)
+                    {
+                        added[i].value[0] -= shift[0];
+                        added[i].value[1] -= shift[1];
+                    }
+                    done[pi] = true;
+                    progress = true;
+
+                    std::vector<Sample> combined(samples);
+                    combined.insert(combined.end(), added.begin(), added.end());
+                    std::vector<double> values;
+                    solve(curve, combined, values);
+                    if (!fits(curve, combined, values, false, tolerance_st, tolerance_colour))
+                    {
+                        rejected = true;
+                        continue;
+                    }
+                    samples.swap(combined);
+                    accepted.push_back(pieces[pi].first);
+                }
+                if (unshared)
+                {
+                    unshared = false; // the joined piece may share vertices with the rest
+                }
+                else if (!progress && std::find(done.begin(), done.end(), false) != done.end())
+                {
+                    unshared = true;
+                    progress = true;
+                }
+            }
         }
 
         static bool fits(const Curve &curve, const std::vector<Sample> &samples, const std::vector<double> &values, bool range,
@@ -1673,7 +1849,7 @@ namespace
 
                 std::vector<Sample> samples;
                 std::vector<unsigned int> accepted;
-                std::vector<std::pair<unsigned int, std::vector<Sample> > > pieces; // component, samples
+                std::vector<std::pair<unsigned int, std::vector<Sample> > > pieces, back; // component, samples
                 bool near = false; // draw triangles of its material around it
                 const std::vector<unsigned int> &candidates = by_material[lower(material_name(bsp, curve.material_id))];
                 for (size_t ci = 0; ci < candidates.size(); ci++)
@@ -1695,6 +1871,7 @@ namespace
                     std::unordered_map<unsigned int, std::vector<std::pair<double, double> > > located;
                     std::vector<Sample> added;
                     bool on = true;
+                    double facing = 0.0;
                     for (size_t i = 0; i < component.triangles.size() && on; i++)
                     {
                         unsigned int v[3];
@@ -1750,6 +1927,7 @@ namespace
                             if (surface.length() > 1e-6 && normal.length() > 1e-6)
                             {
                                 agreement += fabs(dot(surface, normal)) / (surface.length() * normal.length());
+                                facing += dot(surface, normal) / (surface.length() * normal.length());
                                 normals++;
                             }
                         }
@@ -1763,14 +1941,22 @@ namespace
                             Sample sample;
                             // q3map tessellates at fractions 1 / 2^n of a block, and rounds the
                             // positions of the vertices (to 1/4 units?), which moves them off
-                            sample.raw_u = (*found[k])[best[k]].first;
-                            sample.raw_v = (*found[k])[best[k]].second;
-                            sample.u = snap(sample.raw_u);
-                            sample.v = snap(sample.raw_v);
+                            sample.u = sample.raw_u = (*found[k])[best[k]].first;
+                            sample.v = sample.raw_v = (*found[k])[best[k]].second;
                             const DrawVertex1 &vertex = vertices[v[k]];
                             sample.position = vertex_position(vertex);
-                            if ((point(curve, (*found[k])[best[k]].first, (*found[k])[best[k]].second) - sample.position).length() > EPS)
+                            double exact_u, exact_v;
+                            sample.tessellated = rounded_parameters(curve, sample.raw_u, sample.raw_v, sample.position, exact_u, exact_v);
+                            if (sample.tessellated)
                             {
+                                sample.u = exact_u;
+                                sample.v = exact_v;
+                            }
+                            else
+                            {
+                                // a vertex where a brush cut the curve (see Sample::on_grid): its
+                                // values are interpolated along the edge, and the compiler adds it
+                                // again
                                 continue;
                             }
                             sample.value[0] = vertex.st[0];
@@ -1782,8 +1968,16 @@ namespace
                             added.push_back(sample);
                         }
                     }
-                    if (!on || added.empty())
+                    if (!on)
                     {
+                        continue;
+                    }
+                    if (facing > 0.3 * 3 * component.triangles.size())
+                    {
+                        // facing the other way: the triangles of a coincident curve with its rows or
+                        // columns in the other order, i.e. the other side of the surface (a pipe
+                        // seen from inside and from outside), which q3map winds the other way
+                        back.push_back(std::make_pair(candidates[ci], added));
                         continue;
                     }
                     if (component.claimed)
@@ -1795,100 +1989,30 @@ namespace
 
                     pieces.push_back(std::make_pair(candidates[ci], added));
                 }
-
-                // the compiler shifts the texture coordinates of each surface by whole textures;
-                // each piece is brought to the ones fitted so far by a vertex they share, so the
-                // pieces are added outwards from the first one. Pieces that share no vertex with
-                // them (the compiler cut the curve apart, or left parts out) come last: they are
-                // shifted to the fit of the others, if all their vertices are within PREDICTION of
-                // whole textures from it. A piece that does not fit leaves the curve as terrain.
-                std::vector<bool> done(pieces.size(), false);
-                bool rejected = false, progress = true, predict = false;
-                while (progress)
+                if (pieces.empty() && !curve.skip)
                 {
-                    progress = false;
-                    std::vector<double> predicted;
-                    if (predict)
+                    // only triangles facing the other way: a curve the compiler wound the other
+                    // way after all
+                    for (size_t i = 0; i < back.size(); i++)
                     {
-                        solve(curve, samples, predicted);
+                        if (components[back[i].first].claimed)
+                        {
+                            curve.skip = true;
+                        }
                     }
-                    for (size_t pi = 0; pi < pieces.size(); pi++)
+                    if (!curve.skip)
                     {
-                        if (done[pi])
-                        {
-                            continue;
-                        }
-                        std::vector<Sample> added = pieces[pi].second;
-                        double shift[2] = { 0, 0 };
-                        bool shared = samples.empty();
-                        for (size_t i = 0; i < added.size() && !shared; i++)
-                        {
-                            for (size_t j = 0; j < samples.size(); j++)
-                            {
-                                // the same vertex (not the other side of the seam of a closed curve)
-                                if ((added[i].position - samples[j].position).length() < 0.01 && fabs(added[i].u - samples[j].u) + fabs(added[i].v - samples[j].v) < 0.1)
-                                {
-                                    shift[0] = floor(added[i].value[0] - samples[j].value[0] + 0.5);
-                                    shift[1] = floor(added[i].value[1] - samples[j].value[1] + 0.5);
-                                    shared = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!shared && predict)
-                        {
-                            shared = predicted_shift(curve, predicted, added, shift);
-                        }
-                        if (!shared)
-                        {
-                            continue;
-                        }
-                        for (size_t i = 0; i < added.size(); i++)
-                        {
-                            added[i].value[0] -= shift[0];
-                            added[i].value[1] -= shift[1];
-                        }
-                        done[pi] = true;
-                        progress = true;
-
-                        std::vector<Sample> combined(samples);
-                        combined.insert(combined.end(), added.begin(), added.end());
-                        std::vector<double> values;
-                        solve(curve, combined, values);
-                        if (!fits(curve, combined, values, false))
-                        {
-                            // without the vertices of brush cuts (see Sample::on_grid)
-                            std::vector<Sample> grid_only;
-                            for (size_t i = 0; i < added.size(); i++)
-                            {
-                                if (added[i].on_grid())
-                                {
-                                    grid_only.push_back(added[i]);
-                                }
-                            }
-                            if (!grid_only.empty() && grid_only.size() < added.size())
-                            {
-                                combined = samples;
-                                combined.insert(combined.end(), grid_only.begin(), grid_only.end());
-                                solve(curve, combined, values);
-                            }
-                        }
-                        if (!fits(curve, combined, values, false))
-                        {
-                            rejected = true;
-                            continue;
-                        }
-                        samples.swap(combined);
-                        accepted.push_back(pieces[pi].first);
-                    }
-                    if (!progress && !predict && !samples.empty())
-                    {
-                        predict = true;
-                        progress = true;
+                        pieces.swap(back);
                     }
                 }
-                rejected = rejected || std::find(done.begin(), done.end(), false) != done.end();
 
+                bool rejected = false;
+                join(curve, pieces, TOLERANCE_ST, TOLERANCE_COLOUR, samples, accepted, rejected);
+
+                if (!accepted.empty() && samples.empty())
+                {
+                    accepted.clear(); // nothing to fit
+                }
                 if (!accepted.empty())
                 {
                     solve(curve, samples, curve.values);
@@ -1952,96 +2076,111 @@ namespace
             soup_curves[curve.soup].push_back(c);
         }
 
-        // when the exact fit fails: a least-squares fit of the pieces, each shifted by whole textures
-        // to the fit of the ones before it (largest first), without the vertices of brush cuts;
-        // pieces that do not agree with the others are left out (they stay terrain), as long as
-        // the rest hold at least half of the vertices. Accepted if every vertex is within
-        // APPROXIMATE_ST / APPROXIMATE_COLOUR of it. The curve is
-        // then written as a curve, with texture coordinates slightly off, instead of as terrain that
+        // when the exact fit fails: the pieces joined as for it (see join), within APPROXIMATE_ST /
+        // APPROXIMATE_COLOUR; pieces that do not agree with the others are left out (they stay
+        // terrain), as long as the rest hold at least half of the vertices. The curve is then
+        // written as a curve, with texture coordinates slightly off, instead of as terrain that
         // q3map may fail to triangulate (the tessellation is cut by brushes, see Sample::on_grid).
         static bool approximate_fit(Curve &curve, const std::vector<std::pair<unsigned int, std::vector<Sample> > > &pieces, std::vector<unsigned int> &used)
         {
-            std::vector<std::pair<size_t, size_t> > order; // samples, piece
-            std::vector<std::vector<Sample> > kept(pieces.size());
-            for (size_t i = 0; i < pieces.size(); i++)
-            {
-                for (size_t k = 0; k < pieces[i].second.size(); k++)
-                {
-                    if (pieces[i].second[k].on_grid())
-                    {
-                        kept[i].push_back(pieces[i].second[k]);
-                    }
-                }
-                if (kept[i].empty())
-                {
-                    kept[i] = pieces[i].second;
-                }
-                order.push_back(std::make_pair(kept[i].size(), i));
-            }
-            std::sort(order.rbegin(), order.rend());
-
             std::vector<Sample> samples;
             std::vector<unsigned int> taken;
-            for (size_t o = 0; o < order.size(); o++)
-            {
-                std::vector<Sample> added = kept[order[o].second];
-                if (!samples.empty())
-                {
-                    std::vector<double> values;
-                    solve(curve, samples, values);
-                    for (int c = 0; c < 2; c++)
-                    {
-                        double sum = 0.0;
-                        for (size_t i = 0; i < added.size(); i++)
-                        {
-                            double out[CHANNELS];
-                            evaluate(curve, values, added[i].u, added[i].v, out);
-                            sum += added[i].value[c] - out[c];
-                        }
-                        double shift = floor(sum / added.size() + 0.5);
-                        for (size_t i = 0; i < added.size(); i++)
-                        {
-                            added[i].value[c] -= shift;
-                        }
-                    }
-                }
-                std::vector<Sample> combined(samples);
-                combined.insert(combined.end(), added.begin(), added.end());
-                if (!samples.empty())
-                {
-                    // a piece that does not agree with the others is left out: drawn surfaces of
-                    // the same material without collision (another curve, not in the collision
-                    // lump) can lie on this one with another mapping
-                    std::vector<double> values;
-                    solve(curve, combined, values);
-                    if (!fits(curve, combined, values, false, APPROXIMATE_ST, APPROXIMATE_COLOUR))
-                    {
-                        continue;
-                    }
-                }
-                samples.swap(combined);
-                taken.push_back(pieces[order[o].second].first);
-            }
+            bool rejected = false;
+            join(curve, pieces, APPROXIMATE_ST, APPROXIMATE_COLOUR, samples, taken, rejected);
 
             // most of the curve's vertices
             size_t total = 0;
-            for (size_t i = 0; i < kept.size(); i++)
+            for (size_t i = 0; i < pieces.size(); i++)
             {
-                total += kept[i].size();
+                total += pieces[i].second.size();
             }
-            if (samples.size() * 2 < total)
+            if (samples.empty() || samples.size() * 2 < total)
             {
                 return false;
             }
 
             std::vector<double> values;
             solve(curve, samples, values);
-            if (!fits(curve, samples, values, true, APPROXIMATE_ST, APPROXIMATE_COLOUR))
+            if (!fits(curve, samples, values, true, APPROXIMATE_ST, APPROXIMATE_COLOUR) || !same_density(curve, pieces, samples, values))
             {
                 return false;
             }
             curve.values = values;
             used = taken;
+            return true;
+        }
+
+        // the texture of the fit changes no faster than the drawn one: between two vertices of a
+        // piece (no whole-texture shifts), the texture coordinates change by at most "density"
+        // per parameter unit; the fit, between neighbouring points of a fine grid on the blocks
+        // with vertices, by at most four times that (a quadratic's slope is steeper than its
+        // differences). Pieces joined with wrong shifts (where rounded positions leave the
+        // parameters of a tiny curve open) give a fit that runs through many textures between
+        // them.
+        static bool same_density(const Curve &curve, const std::vector<std::pair<unsigned int, std::vector<Sample> > > &pieces, const std::vector<Sample> &samples, const std::vector<double> &values)
+        {
+            double density = 0.0;
+            for (size_t i = 0; i < pieces.size(); i++)
+            {
+                const std::vector<Sample> &piece = pieces[i].second;
+                for (size_t a = 0; a < piece.size(); a++)
+                {
+                    for (size_t b = a + 1; b < piece.size(); b++)
+                    {
+                        double distance = std::max(fabs(piece[a].u - piece[b].u), fabs(piece[a].v - piece[b].v));
+                        if (distance > 0.1)
+                        {
+                            for (int c = 0; c < 2; c++)
+                            {
+                                density = std::max(density, fabs(piece[a].value[c] - piece[b].value[c]) / distance);
+                            }
+                        }
+                    }
+                }
+            }
+            int nu = (curve.width - 1) / 2, nv = (curve.height - 1) / 2;
+            std::vector<bool> covered(nu * nv, false);
+            for (size_t s = 0; s < samples.size(); s++)
+            {
+                int bu = std::max(0, std::min((int) floor(samples[s].u), nu - 1)), bv = std::max(0, std::min((int) floor(samples[s].v), nv - 1));
+                covered[bv * nu + bu] = true;
+            }
+            for (int bv = 0; bv < nv; bv++)
+            {
+                for (int bu = 0; bu < nu; bu++)
+                {
+                    if (!covered[bv * nu + bu])
+                    {
+                        continue;
+                    }
+                    for (int i = 0; i <= GRID; i++)
+                    {
+                        for (int j = 0; j <= GRID; j++)
+                        {
+                            double u = bu + (double) i / GRID, v = bv + (double) j / GRID;
+                            double here[CHANNELS];
+                            evaluate(curve, values, u, v, here);
+                            for (int step = 0; step < 2; step++)
+                            {
+                                double nu2 = u + (step == 0 ? 1.0 / GRID : 0.0), nv2 = v + (step == 1 ? 1.0 / GRID : 0.0);
+                                if ((step == 0 && i == GRID) || (step == 1 && j == GRID))
+                                {
+                                    continue;
+                                }
+                                double there[CHANNELS];
+                                evaluate(curve, values, nu2, nv2, there);
+                                for (int c = 0; c < 2; c++)
+                                {
+                                    if (fabs(there[c] - here[c]) > 4.0 * density / GRID + APPROXIMATE_ST)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return true;
         }
 
@@ -2098,11 +2237,10 @@ namespace
         }
     };
 
-    const double CurveSet::EPS = 0.05;
     const double CurveSet::TJUNCTION = 1.0;
     const double CurveSet::TOLERANCE_ST = 0.001;
-    const double CurveSet::GRID_SNAP = 0.002;
-    const double CurveSet::PREDICTION = 0.3;
+    const double CurveSet::TWIST = 1e-6;
+    const double CurveSet::BEND = 1e-9;
     const double CurveSet::APPROXIMATE_ST = 0.05;
     const double CurveSet::APPROXIMATE_COLOUR = 8.0;
     const double CurveSet::TOLERANCE_COLOUR = 2.0;

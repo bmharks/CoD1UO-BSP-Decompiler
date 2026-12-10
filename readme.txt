@@ -279,41 +279,63 @@ Those are fitted from the draw triangles (CurveSet in src/map.cpp):
   cylinder, whose vertices are all on the rim), belongs to the curve. q3map
   adds the vertices of touching surfaces to the edges (T-junctions); those
   may be up to 1 unit off and are not used for the fit.
+- q3map winds a curve's triangles one way round its (u, v) directions. A
+  piece wound the other way belongs to a coincident curve with its rows (or
+  columns) in the other order: the other side of the same surface (Brooklyn's
+  sewer pipes are each two curves, seen from outside and from inside, with
+  other texture coordinates). Such pieces are left to that curve; only a
+  curve with no other pieces takes them.
 - Each vertex gets its (u, v) on the curve; on closed curves the seam has two,
   and each triangle takes the ones closest together. q3map tessellates at
-  fractions of 1/2^n per bezier block but rounds the vertex positions, so the
-  parameters are snapped to 1/16. Where a brush cuts a curve, the compiler
-  adds vertices at the cut (Dawnville-StationN: beams through a round post).
-  Their parameters are anywhere; snapping them (up to 0.02) puts their
-  values in the wrong place. When a piece does not fit, it is tried again
-  without the vertices that needed more than 0.002 of snapping
-  (Sample::on_grid, GRID_SNAP).
+  fractions of 1/2^n per bezier block and stores the positions rounded to
+  1/4 unit (every curve vertex coordinate of Brooklyn is a multiple of
+  0.25), up to 0.22 units off the curve. A tessellation vertex is therefore
+  found exactly: the step of 1/16 near the located parameters whose curve
+  point, rounded the same way, is the vertex (rounded_parameters). Vertices
+  that are not (the compiler adds them where a brush cuts the curve, on the
+  straight triangle edges, with values interpolated along the edge:
+  Dawnville-StationN's beams through a round post, Brooklyn's pipes through
+  walls) are not used for the fit; a piece of only such vertices joins the
+  curve without being fitted. (Earlier all parameters were snapped to 1/16
+  if within 0.02, which moved the cut vertices: Brooklyn's pipes are cut at
+  v = 0.333, snapped to 0.3125.)
 - s, t and the colour are linear in the control point values: a least squares
   fit. Points no vertex decides (q3map does not subdivide flat directions) are
   set by a weak regularisation: no twist (s along one direction, t along the
   other, as in the source maps), then the middle of the neighbours.
 - The compiler adds a whole number to s and t per surface, and a curve is
-  often several surfaces. Pieces are added outwards from the first one; each
-  takes the whole number shift of a vertex it shares with the pieces before.
-  Pieces that share no vertex (the compiler cut the curve apart or left
-  parts out) come last and take the whole number nearest to the fit of the
-  others, if all their vertices are within 0.3 of it (PREDICTION). A wrong
-  whole number would look the same for a tiling texture, and the result must
-  still pass the fit below.
+  often several surfaces (Brooklyn's pipes: s -195 and 196 on neighbouring
+  pieces). Pieces are added outwards from the largest one; each takes the
+  whole number shift of a vertex it shares with the pieces before (join).
+  When none is left that shares one (the compiler cut the curve apart or
+  left parts out), the largest of the rest is joined with the shift that
+  fits it together with the others best (joining_shift): the minimum of the
+  least squares fit is a quadratic function of the shift, so three fits
+  find it. Where the vertices leave the shift open (the piece is in other
+  bezier blocks) the regularisation decides, which joins the texture
+  smoothly. (Earlier such pieces took the whole number nearest to the fit
+  of the others, extrapolated into their blocks, which is not decided by
+  the others' vertices: most of them were left out, and the curve with
+  them.)
 - A curve is written only if the fit reproduces every vertex (s, t within
   0.001, colour within 2), stays in their range between them, and all of its
   pieces connect. The written curve's triangles are not written again.
 - Otherwise, with approximate_curves = 1 (settings.lua, default), the pieces
-  are fitted together, largest first, each shifted by the whole number
-  nearest the fit of those before, without the brush cut vertices. A piece
-  that does not agree with the ones before (within 0.05) is left out: drawn
+  are joined the same way within 0.05. A piece that does not agree with
+  the ones before is left out: drawn
   curves without collision are not in the collision lump, and one of the
   same material can lie on a colliding curve with another mapping
   (z_dcoy_office: two pipes in one place, t -2.09 and -1.64 at the same
   point). The pieces kept must hold at least half of the vertices. If the
-  fit reproduces them within 0.05 in s and t and 8 in colour, the curve is
-  written with those values (approximate_fit); the pieces left out stay
-  terrain. Curves left as terrain
+  fit reproduces them within 0.05 in s and t and 8 in colour, and its
+  texture changes no faster than the drawn one (same_density: between grid
+  points at most 4 times the largest change per parameter unit between two
+  vertices of a piece), the curve is written with those values
+  (approximate_fit); the pieces left out stay terrain. The density check
+  stops fits of pieces joined with wrong shifts: mp_p4trOl's railings are
+  rings of 1 unit across, where the rounded positions leave the parameters
+  open; joined wrongly, s ran from -79 to 193 around a ring, and q3map
+  crashed writing the BSP. Curves left as terrain
   are drawn from the compiler's tessellation, cut by the brushes around
   them, and q3map often fails to triangulate those patches ("triangulation
   failed!"): of 69 custom maps that failed so, 42 failed on such a patch.
@@ -339,6 +361,13 @@ dam) are written with projected texture coordinates; mp_foy has none, its
 common/cliponeway curves are drawn. Curves of a drawn material without any
 triangles (culled by the compiler, e.g. 4 on airfield) are left out: written,
 they would be drawn.
+
+2026-12-09, after the changes above (exact parameters, cut vertices left out,
+pieces of the other side left to their curve, joining_shift, same_density):
+the 27 stock maps 7302 curves fitted exactly (was 6063), 477 approximately
+(was 907), 1314 left as terrain (was 2123); mp_foy 262 exactly, 24
+approximately (was 230, 29). Brooklyn 666 exactly, 76 approximately (was
+404, 305). The MP_FOY.MAP comparison above was not repeated.
 
 
 How brush texture alignment is recovered
@@ -794,6 +823,22 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
    (another 30) and the compile without the decompiler fixes, so a hopeless
    map takes up to 3 x 30 bsp runs.
 
+6a. Idea, to look at later: rebuild all terrain as clean grids (2026-12-09)
+   Decompiled terrain is the original compile's draw triangles: vertices
+   rounded to about 0.25 units, fans and T-junctions where q3map split the
+   grids. Most workarounds exist for that: snap_terrain, weld_terrain, the
+   T-junction and sliver rules in the decompiler, and most of the test
+   script's triangulation repairs (lifting vertices, removing sliver
+   patches, strips and quads), probably most of the bsp hangs, and part of
+   MAX_MAP_DRAW_INDEXES / MAX_WINDINGS_PER_CELL (rounded vertices keep q3map
+   from merging coplanar triangles). terrain_from_collision already writes
+   the original grids exactly, but only for colliding terrain (dminus1_b4:
+   about 10000 of 37000 terrain triangles). For the rest, fit grids to the
+   draw triangles: the original vertices lie on a regular grid, so the
+   rounding can be undone by fitting the grid instead of moving single
+   vertices. A larger project than the curve fitting (item 5), which comes
+   first.
+
 7a. Maps that compile only without the decompiler fixes (2026-12-09)
    19 maps in the batch run of 2026-12-09 passed only through the script's
    retry with all fixes off ("ONLY WITHOUT THE DECOMPILER FIXES" in
@@ -807,7 +852,12 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
      cells, no portals in the original) and mp_Plaszow (4 cells) stay over:
      the decompiled terrain and curves give more windings than the original.
    - approximate_curves: mp_p4trOl, winterambush_ru, Bahnhof (also passes
-     with caulk_hidden_faces off). Curve fitting (to do item 5).
+     with caulk_hidden_faces off). FIXED by the curve fitting changes (see
+     "How curves are rebuilt"): all three compile with the fixes on.
+     mp_p4trOl and winterambush_ru (the same map) crashed q3map writing the
+     BSP with two approximate curves together: a railing whose s ran from
+     -79 to 193 around a ring 1 unit across (pieces joined with wrong
+     shifts), now refused by same_density.
    - terrain_from_collision: mp_porto_b1, FIXED: a collision grid whose
      cell gives a triangle that is a line (a gable wall with a vertex in the
      middle of its base); the original compile left it out of the draw
