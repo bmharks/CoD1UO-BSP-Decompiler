@@ -1085,6 +1085,7 @@ namespace
         std::vector<double> values;      // per control point: s, t, r, g, b, a
         int soup;                        // the soup it is written with; -1: not drawn
         bool skip;                       // drawn, but not fitted (left as terrain)
+        std::vector<double> turns;       // per draw triangle: u, v of its middle, orientation of its texture (see folded)
     };
 
     class CurveSet
@@ -1567,6 +1568,42 @@ namespace
             }
         }
 
+        // the texture of the fit folds over where the drawn one does not: in the middle of a draw
+        // triangle, the orientation of the fit's (s, t) over (u, v) is the other way round than
+        // the triangle's own (V2's poles, 2 units across, where wrongly joined pieces gave s
+        // running back and forth around the pole, and q3map failed to triangulate it). Brooklyn's
+        // ducts have their texture mirrored on opposite sides, drawn so too, which is kept.
+        // Orientations below a tenth of the largest drawn one are noise (a texture stretched to
+        // a line).
+        static bool folded(const Curve &curve, const std::vector<double> &values)
+        {
+            double largest = 0.0;
+            for (size_t i = 2; i < curve.turns.size(); i += 3)
+            {
+                largest = std::max(largest, fabs(curve.turns[i]));
+            }
+            for (size_t i = 0; i + 2 < curve.turns.size(); i += 3)
+            {
+                unsigned int index[9];
+                double weight[9], du[9], dv[9];
+                weights(curve, curve.turns[i], curve.turns[i + 1], index, weight, du, dv);
+                double su = 0, sv = 0, tu = 0, tv = 0;
+                for (int k = 0; k < 9; k++)
+                {
+                    su += du[k] * values[index[k] * CHANNELS];
+                    sv += dv[k] * values[index[k] * CHANNELS];
+                    tu += du[k] * values[index[k] * CHANNELS + 1];
+                    tv += dv[k] * values[index[k] * CHANNELS + 1];
+                }
+                double turn = su * tv - sv * tu, drawn = curve.turns[i + 2];
+                if (fabs(turn) > 0.1 * largest && fabs(drawn) > 0.1 * largest && (turn > 0) != (drawn > 0))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         static bool on_step(double t, int level)
         {
             double scaled = t * (1 << level);
@@ -2047,6 +2084,7 @@ namespace
                     std::vector<Sample> added;
                     bool on = true;
                     double facing = 0.0;
+                    std::vector<double> turns;
                     for (size_t i = 0; i < component.triangles.size() && on; i++)
                     {
                         unsigned int v[3];
@@ -2111,6 +2149,7 @@ namespace
                             on = false;
                             break;
                         }
+                        size_t first = added.size();
                         for (int k = 0; k < 3; k++)
                         {
                             Sample sample;
@@ -2140,6 +2179,19 @@ namespace
                             }
                             added.push_back(sample);
                         }
+                        if (added.size() == first + 3)
+                        {
+                            // d(s, t) / d(u, v) of the triangle
+                            const Sample *t = &added[first];
+                            double area = (t[1].u - t[0].u) * (t[2].v - t[0].v) - (t[2].u - t[0].u) * (t[1].v - t[0].v);
+                            if (fabs(area) > 1e-6)
+                            {
+                                double turn = ((t[1].value[0] - t[0].value[0]) * (t[2].value[1] - t[0].value[1]) - (t[2].value[0] - t[0].value[0]) * (t[1].value[1] - t[0].value[1])) / area;
+                                turns.push_back((t[0].u + t[1].u + t[2].u) / 3);
+                                turns.push_back((t[0].v + t[1].v + t[2].v) / 3);
+                                turns.push_back(turn);
+                            }
+                        }
                     }
                     if (!on)
                     {
@@ -2161,6 +2213,7 @@ namespace
                     }
 
                     pieces.push_back(std::make_pair(candidates[ci], added));
+                    curve.turns.insert(curve.turns.end(), turns.begin(), turns.end());
                 }
                 if (pieces.empty() && !curve.skip)
                 {
@@ -2275,7 +2328,7 @@ namespace
 
             std::vector<double> values;
             solve(curve, samples, values);
-            if (!fits(curve, samples, values, true, APPROXIMATE_ST, APPROXIMATE_COLOUR) || !same_density(curve, pieces, samples, values))
+            if (!fits(curve, samples, values, true, APPROXIMATE_ST, APPROXIMATE_COLOUR) || !same_density(curve, pieces, samples, values) || folded(curve, values))
             {
                 return false;
             }

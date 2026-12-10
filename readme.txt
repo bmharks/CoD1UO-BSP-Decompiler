@@ -354,7 +354,14 @@ Those are fitted from the draw triangles (CurveSet in src/map.cpp):
   stops fits of pieces joined with wrong shifts: mp_p4trOl's railings are
   rings of 1 unit across, where the rounded positions leave the parameters
   open; joined wrongly, s ran from -79 to 193 around a ring, and q3map
-  crashed writing the BSP. Curves left as terrain
+  crashed writing the BSP. An approximate fit is also refused if its texture
+  folds where the drawn one does not (folded): in the middle of a draw
+  triangle, the orientation of the fit's (s, t) over (u, v) is the other way
+  round than the triangle's own. V2's poles (2 units across) were fitted
+  with s running back and forth around them, and q3map failed to
+  triangulate them. Brooklyn's ducts, whose texture is mirrored on opposite
+  sides in the original, keep it; but 75 of its 83 approximate fits fold
+  near a misplaced vertex at a brush cut and are now terrain. Curves left as terrain
   are drawn from the compiler's tessellation, cut by the brushes around
   them, and q3map often fails to triangulate those patches ("triangulation
   failed!"): of 69 custom maps that failed so, 42 failed on such a patch.
@@ -895,6 +902,37 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
      fixes off too; there the script's triangulation repairs succeeded, with
      the fixes on they did not. NN_LFMjump leaks either way.
    - Tank_Assualt_lmbo, cs_bridge (hang), La_Breche_v1.1: not checked.
+   Rechecked 2026-12-09 with the curve changes (exact parameters,
+   tessellation steps, joining_shift, same_density, folded); full test:
+   - now compile with the fixes on: mp_Camelot, V2 (an approximate curve,
+     see folded), Tank_Assualt_lmbo, cs_bridge, mp_16_omladinska (past
+     MAX_WINDINGS; no vis, like their originals), Bahnhof again.
+   - still only without the fixes:
+     - La_Breche_v1.1: approximate_curves. Two poles 2 units across
+       (-1832 2022/2048 477, industrial/metal@railside), fitted sanely, but
+       q3map fails to triangulate the pole cut by brushes at z 490 and 506
+       (its rounded vertices nearly in a line); as terrain it compiles.
+     - fortyville_ru: no single fix; the failing face is terrain written as
+       long fans from one vertex (5263.25 -4760 217) to points 300+ units
+       away. The clean terrain grids (6a) may fix it.
+     - mp_maaloy_final: no single fix; q3map merges a large floor face at
+       z = -1216 into a polygon that runs back over itself. Not looked at.
+     - debrecen_d: MAX_MAP_DRAW_INDEXES (see above).
+   - NN_LFMjump: fails either way (with the fixes, q3map times out after the
+     script's repairs); its first failure is a 0.1 unit sliver between two
+     angled window faces whose recovered planes meet at slightly different
+     points (-3099.3813 -4419.5712 / -3099.3794 -4419.5725).
+   - MAX_WINDINGS_PER_CELL (bsp step): mp_Plaszow, mp_uo_marsh,
+     mp_uo_marsh_v1_1, mp_uo_marsh_v1_1AWE; not rerun with the full test.
+   TO LOOK AT LATER (2026-12-09, after the second round of curve changes:
+   tessellation_steps, cut vertices on straight edges, contained):
+   - Bahnhof: compiled with the fixes on after the first round of curve
+     changes, then only without them; compiles with the fixes on again since
+     folded (cause not confirmed, probably a folded approximate curve).
+   - germandock: still in the bsp step after more than 4 minutes when the
+     regression run was stopped; it compiled in earlier runs. Run it alone
+     to see whether it hangs or is only slow.
+   - tankers_field, de_militia, vaddhe_b: not run with the current build.
 
 7. Possible problems in two decompiler rules (to check, not seen yet)
    - Shared plane points: now reused only by faces they lie on (see
