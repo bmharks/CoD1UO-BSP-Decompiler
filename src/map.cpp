@@ -1093,6 +1093,7 @@ namespace
         static const double TJUNCTION;  // max. distance of other vertices of its triangles (q3map adds
                                         // the vertices of surfaces that touch it to its edges)
         static const double TOLERANCE_ST;
+        static const double CUT_DISTANCE; // max. distance of a brush cut vertex to the curve to be used
         static const double TWIST, BEND; // squared weights of the regularisation (see solve)
         static const double APPROXIMATE_ST;     // max. texture coordinate error of an approximate fit
         static const double APPROXIMATE_COLOUR; // max. colour error of an approximate fit // max. distance of an unconnected piece's texture coordinates to the fit  // max. snap of the parameters of a tessellation vertex
@@ -1162,6 +1163,13 @@ namespace
             return p;
         }
 
+        // a curve point, rounded as the compiler stores it, is the vertex
+        static bool rounded(const Position &p, const Position &position)
+        {
+            return fabs(floor(p.x * 4.0 + 0.5) / 4.0 - position.x) < 1e-3 && fabs(floor(p.y * 4.0 + 0.5) / 4.0 - position.y) < 1e-3 &&
+                   fabs(floor(p.z * 4.0 + 0.5) / 4.0 - position.z) < 1e-3;
+        }
+
         // The compiler stores draw vertex positions rounded to 1/4 unit (every coordinate of the
         // curve vertices of Brooklyn is a multiple of 0.25), up to 0.22 units off the curve. A
         // tessellation vertex is therefore found exactly: the tessellation step (1/16 of a block)
@@ -1182,9 +1190,7 @@ namespace
                     {
                         continue;
                     }
-                    Position p = point(curve, cu, cv);
-                    if (fabs(floor(p.x * 4.0 + 0.5) / 4.0 - position.x) < 1e-3 && fabs(floor(p.y * 4.0 + 0.5) / 4.0 - position.y) < 1e-3 &&
-                        fabs(floor(p.z * 4.0 + 0.5) / 4.0 - position.z) < 1e-3)
+                    if (rounded(point(curve, cu, cv), position))
                     {
                         double distance = fabs(cu - raw_u) + fabs(cv - raw_v);
                         if (distance < best)
@@ -1294,10 +1300,12 @@ namespace
             Position position;
             double value[CHANNELS];
             bool tessellated;      // see on_grid
+            bool bent;             // a brush cut vertex where the curve bends (see tessellation_steps)
 
             // a vertex of the tessellation, at its exact parameters (see rounded_parameters). The
             // compiler also adds vertices where brushes cut the curve, on the straight edges of
-            // the triangles: off the curve, with the values interpolated along the edge.
+            // the triangles, with the values interpolated along the edge: exact where the curve
+            // is straight (a pipe through a wall), off the curve and its values where it bends.
             bool on_grid() const
             {
                 return tessellated;
@@ -1449,6 +1457,148 @@ namespace
         }
 
         // the fit reproduces the vertices; with range, it also stays within their values
+        // q3map subdivides each bezier block evenly, in steps of 1 / 2^k (per column of blocks
+        // in u, per row in v), and rounds the positions to 1/4 unit. A vertex the compiler added
+        // where a brush cut the curve can still round to a step of 1/16 near it (Brooklyn's
+        // ducts: tessellated in halves, with cut vertices taken for u = 2.0625, 2.3125, ...).
+        // Each step is on every row (column) of the tessellation, a cut vertex taken for one
+        // is not: a finer level counts if its new steps hold, on average, at least half as many
+        // vertices as the steps of the coarser one. Vertices off the steps of their block are
+        // brush cut vertices (see Sample::on_grid), at their located parameters. A vertex off the step whose neighbouring step rounds to it
+        // as well (a small curve: steps 1/4 unit apart) is put on that step.
+        static void tessellation_steps(const Curve &curve, std::vector<std::pair<unsigned int, std::vector<Sample> > > &pieces)
+        {
+            int blocks[2] = { (int) (curve.width - 1) / 2, (int) (curve.height - 1) / 2 };
+            std::vector<int> levels[2];
+            for (int d = 0; d < 2; d++)
+            {
+                for (int block = 0; block < blocks[d]; block++)
+                {
+                    int on[5] = { 0, 0, 0, 0, 0 }, total = 0, all = 0; // on steps of 1 / 2^k
+                    for (size_t pi = 0; pi < pieces.size(); pi++)
+                    {
+                        for (size_t i = 0; i < pieces[pi].second.size(); i++)
+                        {
+                            const Sample &sample = pieces[pi].second[i];
+                            double t = (d == 0) ? sample.u : sample.v;
+                            if (t < block - 1e-9 || t > block + 1 + 1e-9)
+                            {
+                                continue;
+                            }
+                            all++;
+                            if (!sample.tessellated)
+                            {
+                                continue;
+                            }
+                            total++;
+                            for (int k = 0; k <= 4; k++)
+                            {
+                                on[k] += on_step(t, k);
+                            }
+                        }
+                    }
+                    // the finest level k whose new steps (2^(k-1) of them) hold, on average, at least half
+                    // as many vertices as the coarser steps (2^(k-1) + 1 of them; a level between can
+                    // be empty where part of the block is not drawn)
+                    int level = 0;
+                    for (int k = 1; k <= 4; k++)
+                    {
+                        int added = on[k] - on[k - 1];
+                        if (added > 0 && 2.0 * added / (1 << (k - 1)) >= (double) on[k - 1] / ((1 << (k - 1)) + 1))
+                        {
+                            level = k;
+                        }
+                    }
+                    // not known (-1) where most vertices do not round to a step: the compiler did not
+                    // round this curve as assumed, or tessellated it more finely
+                    levels[d].push_back((total * 2 > all) ? level : -1);
+                }
+            }
+
+            for (size_t pi = 0; pi < pieces.size(); pi++)
+            {
+                std::vector<Sample> &piece = pieces[pi].second;
+                for (size_t i = 0; i < piece.size(); i++)
+                {
+                    Sample &sample = piece[i];
+                    for (int d = 0; d < 2 && sample.tessellated; d++)
+                    {
+                        double t = (d == 0) ? sample.u : sample.v;
+                        int level = levels[d][block_of(t, blocks[d])];
+                        if (level < 0 || on_step(t, level))
+                        {
+                            continue;
+                        }
+                        // the nearest step that rounds to the vertex, if any
+                        double scaled = t * (1 << level), best = 1e30;
+                        for (int side = -1; side <= 1; side += 2)
+                        {
+                            double step = (side < 0 ? floor(scaled) : ceil(scaled)) / (1 << level);
+                            Position p = (d == 0) ? point(curve, step, sample.v) : point(curve, sample.u, step);
+                            if (rounded(p, sample.position) && fabs(step - t) < best)
+                            {
+                                best = fabs(step - t);
+                                (d == 0 ? sample.u : sample.v) = step;
+                            }
+                        }
+                        if (best == 1e30)
+                        {
+                            sample.tessellated = false;
+                            sample.u = sample.raw_u;
+                            sample.v = sample.raw_v;
+                        }
+                    }
+                }
+
+                // a brush cut vertex lies on a triangle edge: along u where its v is a step, along v
+                // where its u is one, else across; its values are those of the curve only where the
+                // curve is straight along that edge, else only approximately
+                for (size_t i = 0; i < piece.size(); i++)
+                {
+                    Sample &sample = piece[i];
+                    if (!sample.tessellated)
+                    {
+                        int bu = block_of(sample.u, blocks[0]), bv = block_of(sample.v, blocks[1]);
+                        // (where a block has no tessellation vertex, its steps are not known)
+                        bool u_step = levels[0][bu] < 0 || on_step(sample.u, levels[0][bu]), v_step = levels[1][bv] < 0 || on_step(sample.v, levels[1][bv]);
+                        sample.bent = (!v_step && !straight(curve, 1, bv)) || (!u_step && !straight(curve, 0, bu));
+                    }
+                }
+            }
+        }
+
+        static bool on_step(double t, int level)
+        {
+            double scaled = t * (1 << level);
+            return fabs(scaled - floor(scaled + 0.5)) < 1e-6;
+        }
+
+        static int block_of(double t, int blocks)
+        {
+            return std::max(0, std::min((int) floor(t), blocks - 1));
+        }
+
+        // every row (d = 0) or column (d = 1) of the control points of the block is a straight
+        // line with its middle point halfway
+        static bool straight(const Curve &curve, int d, int block)
+        {
+            int lines = (d == 0) ? curve.height : curve.width;
+            for (int line = 0; line < lines; line++)
+            {
+                const Position *p[3];
+                for (int k = 0; k < 3; k++)
+                {
+                    int along = 2 * block + k;
+                    p[k] = &curve.control[(d == 0) ? line * curve.width + along : along * curve.width + line];
+                }
+                if (((*p[0] + *p[2]) * 0.5 - *p[1]).length() > 0.01)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         // the value of what solve minimises, for one channel
         static double objective(const Curve &curve, const std::vector<Sample> &samples, const std::vector<double> &values, int c)
         {
@@ -1539,7 +1689,7 @@ namespace
         // a vertex they share. A piece that shares no vertex with them (the compiler cut the curve
         // apart, or left parts out) is joined by joining_shift, the largest first. A piece that
         // does not fit (within the tolerances) is left out, and rejected is set.
-        static void join(const Curve &curve, const std::vector<std::pair<unsigned int, std::vector<Sample> > > &pieces, double tolerance_st, double tolerance_colour,
+        static void join(const Curve &curve, const std::vector<std::pair<unsigned int, std::vector<Sample> > > &pieces, double tolerance_st, double tolerance_colour, bool with_bent,
                          std::vector<Sample> &samples, std::vector<unsigned int> &accepted, bool &rejected)
         {
             std::vector<bool> done(pieces.size(), false);
@@ -1561,10 +1711,16 @@ namespace
                     {
                         continue;
                     }
-                    std::vector<Sample> added = pieces[pi].second;
+                    std::vector<Sample> added;
+                    for (size_t i = 0; i < pieces[pi].second.size(); i++)
+                    {
+                        if (with_bent || !pieces[pi].second[i].bent)
+                        {
+                            added.push_back(pieces[pi].second[i]);
+                        }
+                    }
                     if (added.empty())
                     {
-                        // only vertices of brush cuts: nothing to fit
                         done[pi] = true;
                         progress = true;
                         accepted.push_back(pieces[pi].first);
@@ -1607,6 +1763,25 @@ namespace
                     combined.insert(combined.end(), added.begin(), added.end());
                     std::vector<double> values;
                     solve(curve, combined, values);
+                    if (!fits(curve, combined, values, false, tolerance_st, tolerance_colour))
+                    {
+                        // without the vertices of brush cuts where the curve bends (see
+                        // Sample::on_grid); a piece of only those joins without being fitted
+                        combined = samples;
+                        for (size_t i = 0; i < added.size(); i++)
+                        {
+                            if (added[i].on_grid())
+                            {
+                                combined.push_back(added[i]);
+                            }
+                        }
+                        if (combined.size() == samples.size())
+                        {
+                            accepted.push_back(pieces[pi].first);
+                            continue;
+                        }
+                        solve(curve, combined, values);
+                    }
                     if (!fits(curve, combined, values, false, tolerance_st, tolerance_colour))
                     {
                         rejected = true;
@@ -1946,17 +2121,15 @@ namespace
                             const DrawVertex1 &vertex = vertices[v[k]];
                             sample.position = vertex_position(vertex);
                             double exact_u, exact_v;
+                            sample.bent = false;
                             sample.tessellated = rounded_parameters(curve, sample.raw_u, sample.raw_v, sample.position, exact_u, exact_v);
                             if (sample.tessellated)
                             {
                                 sample.u = exact_u;
                                 sample.v = exact_v;
                             }
-                            else
+                            else if ((point(curve, sample.u, sample.v) - sample.position).length() > CUT_DISTANCE)
                             {
-                                // a vertex where a brush cut the curve (see Sample::on_grid): its
-                                // values are interpolated along the edge, and the compiler adds it
-                                // again
                                 continue;
                             }
                             sample.value[0] = vertex.st[0];
@@ -2006,8 +2179,9 @@ namespace
                     }
                 }
 
+                tessellation_steps(curve, pieces);
                 bool rejected = false;
-                join(curve, pieces, TOLERANCE_ST, TOLERANCE_COLOUR, samples, accepted, rejected);
+                join(curve, pieces, TOLERANCE_ST, TOLERANCE_COLOUR, false, samples, accepted, rejected);
 
                 if (!accepted.empty() && samples.empty())
                 {
@@ -2016,7 +2190,7 @@ namespace
                 if (!accepted.empty())
                 {
                     solve(curve, samples, curve.values);
-                    if (rejected || !fits(curve, samples, curve.values, true))
+                    if (rejected || !contained(curve, pieces, samples, curve.values))
                     {
                         if (approximate && approximate_fit(curve, pieces, accepted))
                         {
@@ -2086,7 +2260,7 @@ namespace
             std::vector<Sample> samples;
             std::vector<unsigned int> taken;
             bool rejected = false;
-            join(curve, pieces, APPROXIMATE_ST, APPROXIMATE_COLOUR, samples, taken, rejected);
+            join(curve, pieces, APPROXIMATE_ST, APPROXIMATE_COLOUR, true, samples, taken, rejected);
 
             // most of the curve's vertices
             size_t total = 0;
@@ -2108,6 +2282,16 @@ namespace
             curve.values = values;
             used = taken;
             return true;
+        }
+
+        // an exact fit reproduces the vertices and does not run away between them: it stays in
+        // their range, or, where it leaves it (continuing a straight pipe into a wall, where no
+        // vertex is drawn: mp_harbor), its texture changes no faster than the drawn one. An
+        // approximate fit must do both: pieces joined with wrong shifts spread the vertices'
+        // own range (see same_density).
+        static bool contained(const Curve &curve, const std::vector<std::pair<unsigned int, std::vector<Sample> > > &pieces, const std::vector<Sample> &samples, const std::vector<double> &values)
+        {
+            return fits(curve, samples, values, true) || (fits(curve, samples, values, false) && same_density(curve, pieces, samples, values));
         }
 
         // the texture of the fit changes no faster than the drawn one: between two vertices of a
@@ -2239,6 +2423,7 @@ namespace
 
     const double CurveSet::TJUNCTION = 1.0;
     const double CurveSet::TOLERANCE_ST = 0.001;
+    const double CurveSet::CUT_DISTANCE = 0.05;
     const double CurveSet::TWIST = 1e-6;
     const double CurveSet::BEND = 1e-9;
     const double CurveSet::APPROXIMATE_ST = 0.05;

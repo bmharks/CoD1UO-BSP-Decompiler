@@ -292,13 +292,29 @@ Those are fitted from the draw triangles (CurveSet in src/map.cpp):
   0.25), up to 0.22 units off the curve. A tessellation vertex is therefore
   found exactly: the step of 1/16 near the located parameters whose curve
   point, rounded the same way, is the vertex (rounded_parameters). Vertices
-  that are not (the compiler adds them where a brush cuts the curve, on the
-  straight triangle edges, with values interpolated along the edge:
-  Dawnville-StationN's beams through a round post, Brooklyn's pipes through
-  walls) are not used for the fit; a piece of only such vertices joins the
-  curve without being fitted. (Earlier all parameters were snapped to 1/16
-  if within 0.02, which moved the cut vertices: Brooklyn's pipes are cut at
-  v = 0.333, snapped to 0.3125.)
+  that are not were added by the compiler where a brush cuts the curve, on
+  the straight triangle edges, with values interpolated along the edge
+  (Dawnville-StationN's beams through a round post, Brooklyn's pipes through
+  walls); they keep their located parameters. (Earlier all parameters were
+  snapped to 1/16 if within 0.02, which moved the cut vertices: Brooklyn's
+  pipes are cut at v = 0.333, snapped to 0.3125.)
+- q3map subdivides each bezier block evenly, in steps of 1/2^k, so the step
+  of each block is found from its vertices (tessellation_steps): every step
+  is on every row of the tessellation, a cut vertex that happens to round to
+  a step of 1/16 is not, so the finest level whose new steps hold on average
+  at least half as many vertices as the coarser steps. Vertices off the step
+  are put on the nearest step that rounds to them as well (small curves,
+  where neighbouring 1/16 steps round to the same point: Brooklyn's ducts
+  had vertices of u = 2 taken for 2.0625), else they are cut vertices. A
+  block where most vertices round to no step (some curves of mp_ship) has
+  no known step and is not checked.
+- A cut vertex lies on a triangle edge: along u where its v is a step, along
+  v where its u is one. Its values are the curve's where the curve is
+  straight along that edge (a pipe through a wall: mp_harbor's pipes have
+  only those at one end) and are used for the exact fit; where the curve
+  bends, they are only near it and are used only for the approximate fit
+  (Sample::bent). A piece whose cut vertices do not fit is tried again
+  without them; a piece of only cut vertices joins without being fitted.
 - s, t and the colour are linear in the control point values: a least squares
   fit. Points no vertex decides (q3map does not subdivide flat directions) are
   set by a weak regularisation: no twist (s along one direction, t along the
@@ -318,8 +334,11 @@ Those are fitted from the draw triangles (CurveSet in src/map.cpp):
   the others' vertices: most of them were left out, and the curve with
   them.)
 - A curve is written only if the fit reproduces every vertex (s, t within
-  0.001, colour within 2), stays in their range between them, and all of its
-  pieces connect. The written curve's triangles are not written again.
+  0.001, colour within 2) and all of its pieces connect, and between the
+  vertices it stays in their range or, where it leaves it (a straight pipe
+  continued into a wall, where no vertex is drawn: mp_harbor), its texture
+  changes no faster than the drawn one (contained, same_density). The
+  written curve's triangles are not written again.
 - Otherwise, with approximate_curves = 1 (settings.lua, default), the pieces
   are joined the same way within 0.05. A piece that does not agree with
   the ones before is left out: drawn
@@ -362,12 +381,14 @@ common/cliponeway curves are drawn. Curves of a drawn material without any
 triangles (culled by the compiler, e.g. 4 on airfield) are left out: written,
 they would be drawn.
 
-2026-12-09, after the changes above (exact parameters, cut vertices left out,
-pieces of the other side left to their curve, joining_shift, same_density):
-the 27 stock maps 7302 curves fitted exactly (was 6063), 477 approximately
-(was 907), 1314 left as terrain (was 2123); mp_foy 262 exactly, 24
-approximately (was 230, 29). Brooklyn 666 exactly, 76 approximately (was
-404, 305). The MP_FOY.MAP comparison above was not repeated.
+2026-12-09, after the changes above (exact parameters, tessellation steps,
+cut vertices only where the curve is straight, pieces of the other side left
+to their curve, joining_shift, same_density): the 27 stock maps 7791 curves
+fitted exactly (was 6063), 429 approximately (was 907), 873 left as terrain
+(was 2123); no map has fewer exact fits. Brooklyn 678 exactly, 83
+approximately, 4 terrain (was 404, 305, 56). The MP_FOY.MAP comparison
+above was not repeated. Most approximate fits left (Brooklyn) miss by a few
+thousandths at a few vertices where curves meet brushes and each other.
 
 
 How brush texture alignment is recovered
