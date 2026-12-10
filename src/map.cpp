@@ -434,9 +434,10 @@ namespace
     // leaves an area. The other sides are bevels added by the compiler (for collision) or
     // duplicates; they must not be written. Returns the number of removed sides.
     // drop_slivers: also removes faces thinner than SLIVER_FACE whose removal grows the brush by
-    // at most SLIVER_FACE_GROWTH. Their three points, written with 4 decimals, can give q3map a
-    // face that is a line ("Degenerate triangle ... given to DeriveTextureVectors").
-    unsigned int brush_faces(const std::vector<BrushPlane> &planes, std::vector<Position> &points, std::vector<unsigned int> &materials, std::vector<Winding> *windings = NULL, bool drop_slivers = false)
+    // at most SLIVER_FACE_GROWTH. q3map takes such a face for a line ("Degenerate triangle ...
+    // given to DeriveTextureVectors"): dminus1_b4's 0.02 unit face still does with exact points.
+    // slivers: counts the faces dropped that way (they are part of the number returned).
+    unsigned int brush_faces(const std::vector<BrushPlane> &planes, std::vector<Position> &points, std::vector<unsigned int> &materials, std::vector<Winding> *windings = NULL, bool drop_slivers = false, unsigned int *slivers = NULL)
     {
         // drop duplicate planes (the axial bounds may be repeated in the plane list)
         std::vector<bool> keep(planes.size(), true);
@@ -483,6 +484,10 @@ namespace
                 if (longest > 0.0 && winding_area(winding) / longest < SLIVER_FACE && growth_without(planes, keep, i) <= SLIVER_FACE_GROWTH)
                 {
                     keep[i] = false; // the faces after this one are computed without it, like q3map will
+                    if (slivers)
+                    {
+                        (*slivers)++;
+                    }
                 }
             }
         }
@@ -6971,7 +6976,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         }
     }
 
-    unsigned int brush_total = 0, brush_failed = 0, side_dropped = 0;
+    unsigned int brush_total = 0, brush_failed = 0, side_dropped = 0, sliver_dropped = 0;
     unsigned int triangles_written = 0, triangles_skipped = 0, triangles_snapped = 0, triangles_covered = 0, triangles_welded = 0;
 
     Model *models = bsp->array<Model>(MODELS);
@@ -7125,7 +7130,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                 std::vector<Position> side_points;
                 std::vector<unsigned int> side_materials;
                 std::vector<Winding> side_windings;
-                side_dropped += brush_faces(planes, side_points, side_materials, &side_windings, settings.drop_sliver_faces);
+                side_dropped += brush_faces(planes, side_points, side_materials, &side_windings, settings.drop_sliver_faces, &sliver_dropped);
 
                 // texture alignment, from the draw triangles of each face (before moving by the
                 // origin: q3map projects brush model textures in model space)
@@ -7338,7 +7343,11 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     restore_cursor_position();
     printf("100.0%%\n");
 
-    printf("    %u brushes written, %u skipped, %u bevel / degenerate sides removed\n", brush_total - brush_failed, brush_failed, side_dropped);
+    printf("    %u brushes written, %u skipped, %u bevel / degenerate sides removed\n", brush_total - brush_failed, brush_failed, side_dropped - sliver_dropped);
+    if (settings.drop_sliver_faces)
+    {
+        printf("    %u sliver brush faces dropped (thinner than %g units)\n", sliver_dropped, SLIVER_FACE);
+    }
     if (sealing_written)
     {
         printf("    %u sealing brushes written (behind surfaces that sealed the original without a brush)\n", sealing_written);

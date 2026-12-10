@@ -19,10 +19,12 @@ and a <name>1.pk3 with every file of the original plus the recompiled map as <ma
 
 Results (in custom_test/batch/ unless --results is given):
   output/          the recompiled .pk3 files (or --output)
-  passed.log       one line per map that recompiled: file, map, how it went
+  passed.log       one line per map that recompiled: file, map, how it went (with the
+                   repairs made for q3map and the decompiler fixes used, and their counts)
   skipped.log      one line per skipped file, with the reason
   failed.log       one line per failure: file, map, stage (archive / decompile / compile /
-                   script), reason, and where its files are
+                   script), reason (with "tried:" the repairs and decompiler fixes of the
+                   failed compile), and where its files are
   failed/<name>/   the work files of each failure (extracted pk3, decompiled .map, compile
                    logs) for diagnosing; work files of maps that pass are deleted
   progress.txt     counts so far and the maps being worked on

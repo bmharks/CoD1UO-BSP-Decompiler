@@ -1068,6 +1068,43 @@ def bsp_has_vis(path):
     return len(header) == 8 and struct.unpack('<I', header[:4])[0] > 1
 
 
+# the fix counts the decompiler prints at its end (decompile.log), as (pattern, label)
+DECOMPILER_FIX_COUNTS = (
+    (r'(\d+) sliver brush faces dropped', '%s sliver brush faces dropped'),
+    (r'(\d+) brush faces written as caulk', '%s hidden brush faces caulked'),
+    (r'(\d+) sealing brushes written', '%s sealing brushes'),
+    (r'\d+ fitted from their triangles, (\d+) approximately', '%s curves approximated'),
+    (r'(\d+) terrain grids written from the patch collision lump', '%s terrain grids from collision'),
+    (r'(\d+) terrain vertices moved onto brush corners', '%s terrain vertices snapped'),
+    (r'(\d+) terrain vertices welded', '%s terrain vertices welded'),
+)
+
+
+def decompiler_fixes(map_file):
+    """the decompiler fixes used for map_file (from the decompile.log next to its data folder), as a
+    text for the result line; empty when none was used"""
+    log = os.path.join(os.path.dirname(os.path.dirname(map_file)), 'decompile.log')
+    if not os.path.exists(log):
+        return ''
+    text = open(log, errors='replace').read()
+    used = []
+    for pattern, label in DECOMPILER_FIX_COUNTS:
+        m = re.search(pattern, text)
+        if m and int(m.group(1)):
+            used.append(label % m.group(1))
+    return 'decompiler fixes: ' + ', '.join(used) if used else ''
+
+
+def repair_summary(result):
+    """the repairs compile_map made for q3map (passed or failed), as ', ...' parts of a result line"""
+    return ((', %d invisible sliver patches removed for q3map' % result['repaired'] if result.get('repaired') else '') +
+            (', %d terrain vertices lifted about %g units for q3map' % (result['lifted'], LIFT) if result.get('lifted') else '') +
+            (', %d brush faces moved %g units off the faces they cut, for q3map' % (result['sky_moved'], SKY_GAP) if result.get('sky_moved') else '') +
+            (', %d terrain quads of thin strips (under %g units) removed for q3map' % (result['strip_removed'], STRIP_WIDTH) if result.get('strip_removed') else '') +
+            (', %d flat curve patches moved %g units forward for q3map' % (result['curves_moved'], LIFT) if result.get('curves_moved') else '') +
+            (', ' + result['fixes'] if result.get('fixes') else ''))
+
+
 def compile_map(map_file, new_name, logs, options, original_vis=True):
     """compiles game/uo/maps/test/<new_name>.map; returns a status text or None if q3map failed
 
@@ -1089,6 +1126,7 @@ def compile_map(map_file, new_name, logs, options, original_vis=True):
     # a bsp step that takes longer is q3map hung in its triangulation bug: stop it and repair
     bsp_timeout = timeout if no_limits else min(timeout, getattr(options, 'bsp_timeout', None) or BSP_TIMEOUT * 60)
     built, repaired, lifted, state, hangs = None, 0, 0, {}, 0
+    fixes = decompiler_fixes(map_file)
     for samplesize in sorted({options.samplesize, 32}):
         for attempt in range(MAX_REPAIRS + 1):
             log = os.path.join(logs, 'bsp_%d%s.log' % (samplesize, '_repair%d' % attempt if attempt else ''))
@@ -1127,7 +1165,8 @@ def compile_map(map_file, new_name, logs, options, original_vis=True):
         if built or not re.search(r'MAX_MAP_LIGHTING|lightmap allocation', open(log, errors='replace').read(), re.I):
             break
     if not built:
-        return {'failed': q3map_reason(log), 'log': log, 'repaired': repaired, 'lifted': lifted}
+        return {'failed': q3map_reason(log), 'log': log, 'repaired': repaired, 'lifted': lifted, 'fixes': fixes,
+                'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
     text = open(built, errors='replace').read()
     dropped = text.count('has the same cell on both sides')
 
@@ -1136,7 +1175,8 @@ def compile_map(map_file, new_name, logs, options, original_vis=True):
     vis = 'vis'
     if run_tool('q3map.exe', ['-vis'] + ([] if options.full_vis else ['-fast']) + ['-game', 'uo', dos_map], vis_log, timeout) != 0 or 'TIMEOUT' in open(vis_log, errors='replace').read():
         if original_vis or not os.path.exists(bsp):
-            return {'failed': 'vis: ' + q3map_reason(vis_log), 'log': vis_log, 'repaired': repaired, 'lifted': lifted}
+            return {'failed': 'vis: ' + q3map_reason(vis_log), 'log': vis_log, 'repaired': repaired, 'lifted': lifted, 'fixes': fixes,
+                    'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
         # the original has no vis either (released leaking or not vised): the same in game
         vis = 'no vis, like the original (vis failed: %s)' % q3map_reason(vis_log)
 
@@ -1155,7 +1195,7 @@ def compile_map(map_file, new_name, logs, options, original_vis=True):
         entities = open(map_file + '.strays', encoding='latin-1').read()
         insert_entities(bsp, entities)
         strays = entities.count('{\n')
-    return {'strays': strays, 'bsp': bsp,'log': built, 'dropped': dropped, 'light': light, 'vis': vis, 'repaired': repaired, 'lifted': lifted, 'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
+    return {'fixes': fixes, 'strays': strays, 'bsp': bsp,'log': built, 'dropped': dropped, 'light': light, 'vis': vis, 'repaired': repaired, 'lifted': lifted, 'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
 
 
 def game_index():
@@ -1343,19 +1383,17 @@ def test_pk3(custom, options, quiet=False, wine=True):
                 results.append('%s: %s' % (name, e))
                 continue
             if 'failed' in result:
-                failures.append((name, 'compile', result['failed'], logs))
-                results.append('%s: q3map failed: %s (logs in %s)' % (name, result['failed'], logs))
+                tried = repair_summary(result)[2:]
+                reason = result['failed'] + ('; tried: ' + tried if tried else '')
+                failures.append((name, 'compile', reason, logs))
+                results.append('%s: q3map failed: %s (logs in %s)' % (name, reason, logs))
                 continue
             built.append((name, folder, result['bsp']))
             results.append('%s -> %s: compiled, portals %s, %s%s' % (name, new, 'on' if portals else 'off', result['light'],
                            (', ' + result['vis'] if result['vis'] != 'vis' else '') +
                            (', ONLY WITHOUT THE DECOMPILER FIXES (%s): a fix breaks this map' % ', '.join(DECOMPILER_FIXES) if result.get('no_fixes') else '') +
                            (', %d portals dropped by q3map (those doorways do not draw)' % result['dropped'] if portals and result['dropped'] else '') +
-                           (', %d invisible sliver patches removed for q3map' % result['repaired'] if result['repaired'] else '') +
-                           (', %d terrain vertices lifted about %g units for q3map' % (result['lifted'], LIFT) if result['lifted'] else '') +
-                           (', %d brush faces moved %g units off the faces they cut, for q3map' % (result['sky_moved'], SKY_GAP) if result.get('sky_moved') else '') +
-                           (', %d terrain quads of thin strips (under %g units) removed for q3map' % (result['strip_removed'], STRIP_WIDTH) if result.get('strip_removed') else '') +
-                           (', %d flat curve patches moved %g units forward for q3map' % (result['curves_moved'], LIFT) if result.get('curves_moved') else '') +
+                           repair_summary(result) +
                            (', %d entities outside the sealed map kept from q3map and put back into the bsp' % result['strays'] if result.get('strays') else '')))
     finally:
         for link in glob.glob(os.path.join(GAME, 'uo', 'zz[yz]_*.pk3')):
