@@ -187,6 +187,15 @@ Several problems in the generated .map, each one fatal for q3map:
     without them. Their problem faces lie on axial planes with quarter
     unit coordinates: rounded draw vertices (terrain, meshes) meeting
     brushes, not plane points.
+  - Batch of 2026-12-10 (first with the exact points): 1943 passed, 60
+    failed (the run of 2026-12-09 18:16: 1965 / 37). Old_City is a
+    regression: it compiles with the build before the exact points, and
+    now fails (bsp, no repairs) on a large face at z 568 that passes
+    twice through (2222.25 1759.75), where two whole-number walls cross.
+    About 4500 point lines differ between the two .map files, none on
+    that face. TO DO: bisect which brushes cause it, and compare the
+    other new failures with the old build the same way (paddyville,
+    mp_uo_tuchola_b2 and mp_narva_ru fail with both builds).
 
 - Rounded draw vertices can make several copies of one source point, up to
   0.5 units apart, with thin triangles between them (Big_House: a fan hub at
