@@ -154,6 +154,40 @@ Several problems in the generated .map, each one fatal for q3map:
   ambiguous for all but small normals (37 of 113 sloped planes in
   dminus1_b4, 0 of 6 in russian_dojo).
 
+- Plane points that are not whole numbers were written with 4 decimals.
+  On a short face (NN_LFMjump's window panes: points 1.3 units apart) that
+  rounding tilted the plane by up to 1.5e-5, more than q3map's normal
+  epsilon (1e-5). So the ~10 coincident brushes of a pane (glass3 and
+  common/blank, whose faces are too short for the shared points) gave q3map
+  several planes it did not merge, and a 0.12 unit sliver where they met
+  ("triangulation failed"). Found 2026-12-09. Now each such point is moved
+  a few float steps (at most ~0.01 units) to a position that is exact as a
+  32-bit float and lies on the BSP plane to about 1e-8
+  (plane_exact_point), and is written exactly (format_point in
+  src/common.cpp, e.g. -3105.069091796875). This holds whether q3map reads
+  the numbers as floats or doubles. The coincident sides now agree to 9
+  digits. russian_dojo, mp_stachanov and mp_pierrambo_hotel still compile.
+  NN_LFMjump now fails at the next pane (-2358.92 -4416.15, z 288-944) on a
+  strip whose slanted edge lies on no plane of the map, so q3map makes it
+  while splitting or merging faces. Not solved yet.
+  Checked 2026-12-10 which workarounds the exact points make unneeded
+  (bsp + vis -fast, no repairs):
+  - drop_sliver_faces off: La_Breche_ru and Les_Ouillers compile,
+    Alpenrod_2_UO gets to the lightmaps (samplesize 32 is then needed).
+    dminus1_b4 still fails: a face only 0.02 units wide is degenerate
+    for q3map at any precision. So the fix stays, for truly thin faces.
+  - shared_plane_points not used: russian_dojo, mp_stachanov,
+    mp_pierrambo_hotel, dminus1_b4, mp_african_slaughter_v1 compile;
+    gg_harbor_extra (terrain) and hq_dunkirk (vis) fail the same with
+    and without. The sharing is likely no longer needed: TO DO, remove
+    shared_plane_points and shared_points_on_face (after a wider check).
+  - The brush face repairs of the test script are still needed: all 7
+    maps (bas_farm_b2/b3, de_militia, mp_maaloy_final,
+    REV_SaintPeterburgSeaport, mp_ouistreham_beta, tankers_field) fail
+    without them. Their problem faces lie on axial planes with quarter
+    unit coordinates: rounded draw vertices (terrain, meshes) meeting
+    brushes, not plane points.
+
 - Rounded draw vertices can make several copies of one source point, up to
   0.5 units apart, with thin triangles between them (Big_House: a fan hub at
   -3933.5 -1024 and copies at -3934 / -3933.5 -1034). Terrain vertices of a
@@ -912,6 +946,8 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
        (-1832 2022/2048 477, industrial/metal@railside), fitted sanely, but
        q3map fails to triangulate the pole cut by brushes at z 490 and 506
        (its rounded vertices nearly in a line); as terrain it compiles.
+       TO LOOK AT LATER: how the original compile handled these poles (its
+       draw triangles of them, whether they are cut at z 490 / 506 there).
      - fortyville_ru: no single fix; the failing face is terrain written as
        long fans from one vertex (5263.25 -4760 217) to points 300+ units
        away. The clean terrain grids (6a) may fix it.

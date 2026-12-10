@@ -221,6 +221,58 @@ namespace
         return key;
     }
 
+    // Moves a point of a sloped plane by a few float steps to a position that is exact as a float
+    // and lies on the plane (to about 1e-8). Written with 4 decimals, or read as floats by q3map,
+    // the points of a short face tilted its plane by more than q3map's normal epsilon (1e-5):
+    // coincident brushes then gave q3map planes that it did not merge, and slivers where they met
+    // (NN_LFMjump's glass panes, points 1.3 units apart). The point is then written exactly.
+    Position plane_exact_point(const Position &point, const BrushPlane &plane)
+    {
+        const int REACH = 32; // float steps tried on each free axis
+        double c[3] = { point.x, point.y, point.z }, n[3] = { plane.normal.x, plane.normal.y, plane.normal.z };
+        int a = 0;
+        for (int i = 1; i < 3; i++)
+        {
+            if (fabs(n[i]) > fabs(n[a]))
+            {
+                a = i;
+            }
+        }
+        int b = (a + 1) % 3, e = (a + 2) % 3;
+        // the float values around each free coordinate, nearest first
+        float steps[2][2 * REACH + 1];
+        for (int axis = 0; axis < 2; axis++)
+        {
+            float up = (float) c[axis == 0 ? b : e], down = up;
+            steps[axis][0] = up;
+            for (int k = 1; k <= REACH; k++)
+            {
+                up = nextafterf(up, INFINITY);
+                down = nextafterf(down, -INFINITY);
+                steps[axis][2 * k - 1] = up;
+                steps[axis][2 * k] = down;
+            }
+        }
+        double best_error = 1e30, best[3] = { c[0], c[1], c[2] };
+        for (int i = 0; i <= 2 * REACH && best_error > 1e-9; i++)
+        {
+            for (int j = 0; j <= 2 * REACH && best_error > 1e-9; j++)
+            {
+                float vb = steps[0][i], ve = steps[1][j];
+                float va = (float) ((plane.distance - n[b] * vb - n[e] * ve) / n[a]);
+                double error = fabs(n[a] * va + n[b] * vb + n[e] * ve - plane.distance);
+                if (error < best_error)
+                {
+                    best_error = error;
+                    best[a] = va;
+                    best[b] = vb;
+                    best[e] = ve;
+                }
+            }
+        }
+        return Position(best[0], best[1], best[2]);
+    }
+
     // picks three points of the face winding that define the plane as accurately as possible,
     // ordered so that q3map derives the same (outward facing) normal
     bool plane_points(const Winding &winding, const BrushPlane &plane, Position points[3])
@@ -303,6 +355,14 @@ namespace
             for (int i = 0; i < 3; i++)
             {
                 points[i] = snapped[i];
+            }
+        }
+        // points not on whole numbers are placed exactly on the plane
+        for (int i = 0; i < 3; i++)
+        {
+            if (points[i].x != floor(points[i].x) || points[i].y != floor(points[i].y) || points[i].z != floor(points[i].z))
+            {
+                points[i] = plane_exact_point(points[i], plane);
             }
         }
         if (!axial)

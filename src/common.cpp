@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <stdlib.h>
 
 std::string to_str(unsigned int number)
 {
@@ -48,6 +49,27 @@ std::string format_number(double value)
         text.erase(text.size() - 1);
     }
     return text;
+}
+
+// brush points: a float value (plane_exact_point places the points of sloped planes on float
+// values that lie on the plane) is written exactly, in the fewest decimals that read back as it;
+// other values as format_number
+static std::string format_point(double value)
+{
+    if ((double) (float) value != value || fabs(value) >= 1e6)
+    {
+        return format_number(value);
+    }
+    char buffer[64];
+    for (int decimals = 0; decimals <= 30; decimals++)
+    {
+        snprintf(buffer, sizeof(buffer), "%.*f", decimals, value);
+        if (strtod(buffer, NULL) == value)
+        {
+            break;
+        }
+    }
+    return (strcmp(buffer, "-0") == 0) ? "0" : buffer;
 }
 
 void write_vertex(FILE *output, const BSP::DrawVertex1 &vertex, const Settings &settings, bool turned, const Position &offset)
@@ -228,9 +250,9 @@ void write_brush(FILE *output, Position position1, Position position2, Position 
     std::string name = map_texture_name(texture, settings, caulk);
 
     std::string p[9] = {
-        format_number(position1.x), format_number(position1.y), format_number(position1.z),
-        format_number(position2.x), format_number(position2.y), format_number(position2.z),
-        format_number(position3.x), format_number(position3.y), format_number(position3.z)
+        format_point(position1.x), format_point(position1.y), format_point(position1.z),
+        format_point(position2.x), format_point(position2.y), format_point(position2.z),
+        format_point(position3.x), format_point(position3.y), format_point(position3.z)
     };
 
     if (settings.map_version > 1)
