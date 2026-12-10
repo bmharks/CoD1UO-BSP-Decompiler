@@ -170,32 +170,8 @@ Several problems in the generated .map, each one fatal for q3map:
   NN_LFMjump now fails at the next pane (-2358.92 -4416.15, z 288-944) on a
   strip whose slanted edge lies on no plane of the map, so q3map makes it
   while splitting or merging faces. Not solved yet.
-  Checked 2026-12-10 which workarounds the exact points make unneeded
-  (bsp + vis -fast, no repairs):
-  - drop_sliver_faces off: La_Breche_ru and Les_Ouillers compile,
-    Alpenrod_2_UO gets to the lightmaps (samplesize 32 is then needed).
-    dminus1_b4 still fails: a face only 0.02 units wide is degenerate
-    for q3map at any precision. So the fix stays, for truly thin faces.
-  - shared_plane_points not used: russian_dojo, mp_stachanov,
-    mp_pierrambo_hotel, dminus1_b4, mp_african_slaughter_v1 compile;
-    gg_harbor_extra (terrain) and hq_dunkirk (vis) fail the same with
-    and without. The sharing is likely no longer needed: TO DO, remove
-    shared_plane_points and shared_points_on_face (after a wider check).
-  - The brush face repairs of the test script are still needed: all 7
-    maps (bas_farm_b2/b3, de_militia, mp_maaloy_final,
-    REV_SaintPeterburgSeaport, mp_ouistreham_beta, tankers_field) fail
-    without them. Their problem faces lie on axial planes with quarter
-    unit coordinates: rounded draw vertices (terrain, meshes) meeting
-    brushes, not plane points.
-  - Batch of 2026-12-10 (first with the exact points): 1943 passed, 60
-    failed (the run of 2026-12-09 18:16: 1965 / 37). Old_City is a
-    regression: it compiles with the build before the exact points, and
-    now fails (bsp, no repairs) on a large face at z 568 that passes
-    twice through (2222.25 1759.75), where two whole-number walls cross.
-    About 4500 point lines differ between the two .map files, none on
-    that face. TO DO: bisect which brushes cause it, and compare the
-    other new failures with the old build the same way (paddyville,
-    mp_uo_tuchola_b2 and mp_narva_ru fail with both builds).
+  Since limited to small triangles (Old_City); what this changed, and the
+  batch runs with and without it: see "Turning things on/off".
 
 - Rounded draw vertices can make several copies of one source point, up to
   0.5 units apart, with thin triangles between them (Big_House: a fan hub at
@@ -1001,6 +977,86 @@ mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
      (mp_MSIA_ru stops at MAX_MAP_DRAW_INDEXES; not known if this rule is the
      cause). Check: count terrain triangles / patches with and without the
      rule on a few maps, and decompile mp_MSIA_ru with the rule off.
+
+
+Turning things on/off
+---------------------
+
+What switching a fix, a repair or a q3map setting on or off did, measured
+(newest first). "No repairs" = bsp + vis -fast of the decompiled map alone
+(scratchpad chk.sh); "batch" = test_custom_maps_batch.py over all 2138 files
+(135 skipped, they hold no CoD1 map).
+
+Batch runs:
+
+  run (finished)       decompiler   q3map bsp                passed failed
+  2026-12-09 18:16     b85729b      -blocksize 0, grid retry  1965    37
+  2026-12-10 05:35     5fb63d7      grid always               1943    60
+  2026-12-10 14:23     b41dbbe      -blocksize 0, grid retry  1965    38
+  (the last in custom_test/batch_b41dbbe_noblock, with --grid-retry and
+  --decompiler; between b85729b and 5fb63d7: the curve rebuild, the fold
+  check, exact plane points, grid always on)
+
+q3map's 1024 unit block grid (af94d19, 2026-12-09: on always):
+- Cost most of the drop to 1943. Against that run, the 14:23 run (blocksize
+  0 first, the grid as a retry) compiles 27 more maps, all with -blocksize
+  0 directly: paddyville, mp_uo_tuchola_b2, mp_narva_ru, Old_City,
+  La_Breche_v1.1, mp_uo_smolensk (+ 1.1, smolensk_beta2), rhine_russian,
+  rhine_sd, csm_showdown, Druckkammernfinal, mp_uo_badburlyburg (the last
+  three had timed out), ... 103 maps passed only with the grid retry.
+- It lost 5: mp_kkf, mp_uo_fortyville_night, research_facility_ru tried
+  the grid too and still failed (they compile with the newer decompiler);
+  mp_uo_ardennes1944_beta2 and mp_uo_janguru_fukuzei end in
+  MAX_WINDINGS_PER_CELL with -blocksize 0, which does not retry the grid,
+  and compiled with the grid.
+- Since 2026-12-10 the default again: -blocksize 0 first, the grid as a
+  retry after "triangulation failed", MAX_WINDINGS_PER_CELL (new) or a vis
+  leaf with too many portals or faces (--always-grid for the grid only).
+
+Exact plane points (plane_exact_point, 2026-12-09/10):
+- Everywhere (da92ac0): fixes NN_LFMjump's first pane. Old_City fails with
+  the grid: bisected to one line, a point of a sloped wall moved 0.0027
+  off x = 1704, so two sloped walls through that point crossed beside the
+  x = 1704 wall (a sliver). paddyville, mp_uo_tuchola_b2, mp_narva_ru fail
+  with and without (no repairs, grid), so not caused by it.
+- Limited (tried): whole-number coordinates never move, and only
+  sloped planes whose point triangle is lower than 16 units
+  get exact points. No repairs: Old_City,
+  russian_dojo, mp_stachanov, La_Breche_ru compile; mp_pierrambo_hotel
+  and Les_Ouillers (sliver faces kept) fail, though they compiled with
+  exact points everywhere. Bisecting mp_pierrambo_hotel finds no single
+  line: q3map's triangulation bug reacts to many small point changes
+  together, so point schemes have to be compared over many maps.
+- Now a setting and a retry (2026-12-10): exact_plane_points = 0 in
+  settings.lua writes the corners with 4 decimals as before (Old_City's
+  .map is then the same as the old build's, line for line); 1 places the
+  points of sloped planes exactly (whole-number coordinates kept, all
+  sloped planes). test_custom_map.py decompiles with 0, and when bsp fails
+  with the triangulation bug (triangulation failed, a problem face, a
+  degenerate triangle, a hang) decompiles again with 1 and compiles again,
+  before the retry without the decompiler fixes. The result line then says
+  "with exact plane points".
+
+Shared plane points (shared_plane_points), with exact points everywhere,
+no repairs: russian_dojo, mp_stachanov, mp_pierrambo_hotel, dminus1_b4,
+mp_african_slaughter_v1 compile without them; gg_harbor_extra (terrain)
+and hq_dunkirk (vis) fail the same with and without. Likely not needed any
+more: TO DO, remove (after a wider check).
+
+drop_sliver_faces off, with exact points everywhere, no repairs:
+La_Breche_ru and Les_Ouillers compile, Alpenrod_2_UO gets to the lightmaps
+(samplesize 32 then). dminus1_b4 still fails: its face is 0.02 units wide,
+degenerate for q3map at any precision. Stays on, for truly thin faces.
+
+The brush face repairs of the test script (moving faces off the faces they
+cut, nudging faces into their brush) off, no repairs: all 7 maps that used
+them fail (bas_farm_b2/b3, de_militia, mp_maaloy_final,
+REV_SaintPeterburgSeaport, mp_ouistreham_beta, tankers_field). Their
+problem faces lie on axial planes with quarter-unit coordinates: rounded
+draw vertices (terrain, meshes) meeting brushes, not plane points. Needed.
+
+Cell portals: a backup only (map_portals = 0, portals after
+MAX_WINDINGS_PER_CELL) in all three batch runs.
 
 
 How cell portals are rebuilt

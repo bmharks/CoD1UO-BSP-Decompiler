@@ -43,6 +43,7 @@ struct Settings
     bool weld_terrain;     // CoD1: weld terrain vertices closer than 0.5 units (rounded copies of one point)
     bool drop_sliver_faces; // drop brush faces thinner than 0.1 units (if the brush stays nearly the same)
     bool seal_like_original; // CoD1: caulk brushes behind surfaces that sealed the original without a brush
+    bool exact_plane_points; // brush plane points placed exactly on their planes (else corners with 4 decimals)
 
     Settings() :
         pause(false),
@@ -77,7 +78,8 @@ struct Settings
         weld_terrain(true),
         caulk_hidden_faces(true),
         drop_sliver_faces(true),
-        seal_like_original(true)
+        seal_like_original(true),
+        exact_plane_points(false)
     {
     }
 };

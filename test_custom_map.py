@@ -20,6 +20,9 @@ usage: ./test_custom_map.py <custom.pk3> [options]
                  compile hangs MAX_HANGS (3) times is given up.
   --no-limits    for tricky maps: no bsp time limit of its own (the bsp step gets --timeout
                  too) and no limit on hangs
+  --always-grid  q3map bsp with the 1024 unit block grid from the start (by default -blocksize 0
+                 first and the grid as a retry; see compile_map)
+  --decompiler P another bsp_decompiler build than bin/bsp_decompiler (for comparisons)
   --with P.pk3   another .pk3 the map takes textures, shaders or models from (e.g. a texture
                  pack); can be given more than once. Used for compiling only, not packed.
 
@@ -28,6 +31,9 @@ For each BSP in the .pk3 (maps/*.bsp, maps/mp/*.bsp) it:
   2. compiles the .map with the UO mod tools under wine: q3map (bsp), q3map -vis, flare
      (if q3map fails with "triangulation failed", terrain patches at the reported polygon made
      only of triangles thinner than 0.3 units - invisible strips - are removed, and it retries)
+     If the bsp step still fails, the map is decompiled and compiled again: with exact plane
+     points (exact_plane_points = 1) after the triangulation bug, then without the decompiler
+     fixes, then with cell portals after MAX_WINDINGS_PER_CELL.
   3. writes custom_test/output/<pk3 name><suffix>.pk3 with every file of the original .pk3,
      unchanged and in the same folders, plus the recompiled map under its new name and the
      files the game finds by map name, copied to the new name: the map script (calls into
@@ -274,7 +280,11 @@ def limit_decompiler_memory():
 DECOMPILER_FIXES = ('snap_terrain', 'weld_terrain', 'caulk_hidden_faces', 'drop_sliver_faces', 'terrain_from_collision', 'approximate_curves')
 
 
-def decompile(bsp, folder, portals, fixes=True):
+# bsp failures a decompile with exact plane points may get past (the triangulation bug, its hangs)
+EXACT_POINTS_RETRY = re.compile(r'^(?!vis:).*(triangulation failed|Problem face|Degenerate triangle|TIMEOUT)')
+
+
+def decompile(bsp, folder, portals, fixes=True, exact_points=False):
     """bsp -> .map with bin/bsp_decompiler; returns the .map path"""
     os.makedirs(folder, exist_ok=True)
     shutil.copy(DECOMPILER, os.path.join(folder, 'bsp_decompiler'))
@@ -284,6 +294,7 @@ def decompile(bsp, folder, portals, fixes=True):
     settings = re.sub(r'^map_portals\s*=\s*\d+', 'map_portals = %d' % (1 if portals else 0), settings, flags=re.M)
     for fix in DECOMPILER_FIXES:
         settings = re.sub(r'^%s\s*=\s*\d+' % fix, '%s = %d' % (fix, 1 if fixes else 0), settings, flags=re.M)
+    settings = re.sub(r'^exact_plane_points\s*=\s*\d+', 'exact_plane_points = %d' % (1 if exact_points else 0), settings, flags=re.M)
     open(os.path.join(folder, 'settings.lua'), 'w').write(settings)
     name = os.path.splitext(os.path.basename(bsp))[0]
     data = os.path.join(folder, 'data', name + '.map')
@@ -1105,13 +1116,20 @@ def repair_summary(result):
             (', ' + result['fixes'] if result.get('fixes') else ''))
 
 
-def compile_map(map_file, new_name, logs, options, original_vis=True):
+def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid=None):
     """compiles game/uo/maps/test/<new_name>.map; returns a status text or None if q3map failed
 
     q3map runs with its 1024 unit block grid, as the originals were compiled. With -blocksize 0
     (used until 2026-12-09) the space under a map's terrain could be one leaf too large for vis
     ("Leaf with too many portals"), and the script compiled such maps again with the grid; on a
-    sample of 36 maps the grid compiled 3 more (LS_Darkness, Mink_Night, mp_uo_janguru_fukuzei)."""
+    sample of 36 maps the grid compiled 3 more (LS_Darkness, Mink_Night, mp_uo_janguru_fukuzei).
+    The batch of 2026-12-10 with the grid always on (1943 passed) lost 27 maps that compile with
+    -blocksize 0 (readme, "Turning things on/off"), so that is back: -blocksize 0 first, the grid
+    when the triangulation fails, the bsp ends in MAX_WINDINGS_PER_CELL, or a vis leaf has too many
+    portals or faces. --always-grid (options.always_grid) uses the grid from the start."""
+    if block_grid is None:
+        block_grid = getattr(options, 'always_grid', False)
+    retry_grid = not block_grid
     maps = os.path.join(GAME, 'uo', 'maps', 'test')
     os.makedirs(maps, exist_ok=True)
     for old in glob.glob(os.path.join(maps, new_name + '.*')):
@@ -1129,9 +1147,9 @@ def compile_map(map_file, new_name, logs, options, original_vis=True):
     fixes = decompiler_fixes(map_file)
     for samplesize in sorted({options.samplesize, 32}):
         for attempt in range(MAX_REPAIRS + 1):
-            log = os.path.join(logs, 'bsp_%d%s.log' % (samplesize, '_repair%d' % attempt if attempt else ''))
-            print('    q3map bsp (samplesize %d)...' % samplesize, flush=True)
-            run_tool('q3map.exe', ['-game', 'uo', '-samplesize', str(samplesize), dos_map], log, bsp_timeout)
+            log = os.path.join(logs, '%sbsp_%d%s.log' % ('' if block_grid else 'noblock_', samplesize, '_repair%d' % attempt if attempt else ''))
+            print('    q3map bsp (samplesize %d%s)...' % (samplesize, '' if block_grid else ', blocksize 0'), flush=True)
+            run_tool('q3map.exe', ['-game', 'uo', '-samplesize', str(samplesize)] + ([] if block_grid else ['-blocksize', '0']) + [dos_map], log, bsp_timeout)
             leaks = bool(re.search(r'\*+ leaked \*+', open(log, errors='replace').read()))
             if not state.get('moves'):
                 state['leaked_unmoved'] = leaks  # the map leaks as decompiled (or after other repairs)
@@ -1165,15 +1183,34 @@ def compile_map(map_file, new_name, logs, options, original_vis=True):
         if built or not re.search(r'MAX_MAP_LIGHTING|lightmap allocation', open(log, errors='replace').read(), re.I):
             break
     if not built:
-        return {'failed': q3map_reason(log), 'log': log, 'repaired': repaired, 'lifted': lifted, 'fixes': fixes,
-                'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
+        failed = {'failed': q3map_reason(log), 'log': log, 'repaired': repaired, 'lifted': lifted, 'fixes': fixes,
+                  'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
+        # the repairs did not reach it: q3map merges a face's pieces across the whole map without
+        # the block grid (carentan_mg's sky ceiling); with it, as the originals were compiled
+        # MAX_WINDINGS_PER_CELL: too many surfaces in one cell; the grid splits them (it compiled
+        # mp_uo_ardennes1944_beta2 and mp_uo_janguru_fukuzei)
+        if retry_grid and re.search(r'triangulation failed|MAX_WINDINGS_PER_CELL', open(log, errors='replace').read()):
+            print('    %s: again with the 1024 unit block grid' % q3map_reason(log)[:60], flush=True)
+            again = compile_map(map_file, new_name, logs, options, original_vis, True)
+            if 'failed' not in again:
+                again['vis'] += ' (block grid)' if again['vis'] == 'vis' else ''
+                return again
+        return failed
     text = open(built, errors='replace').read()
     dropped = text.count('has the same cell on both sides')
 
     print('    q3map vis%s...' % ('' if options.full_vis else ' -fast'), flush=True)
-    vis_log = os.path.join(logs, 'vis.log')
+    vis_log = os.path.join(logs, 'vis.log' if block_grid else 'noblock_vis.log')
     vis = 'vis'
     if run_tool('q3map.exe', ['-vis'] + ([] if options.full_vis else ['-fast']) + ['-game', 'uo', dos_map], vis_log, timeout) != 0 or 'TIMEOUT' in open(vis_log, errors='replace').read():
+        if retry_grid and re.search(r'Leaf with too many (portals|faces)', open(vis_log, errors='replace').read()):
+            print('    vis: a leaf with too many portals or faces: again with the 1024 unit block grid', flush=True)
+            again = compile_map(map_file, new_name, logs, options, original_vis, True)
+            if 'failed' in again:
+                again['failed'] = 'vis: %s (with the block grid: %s)' % (q3map_reason(vis_log), again['failed'])
+            else:
+                again['vis'] += ' (block grid)' if again['vis'] == 'vis' else ''
+            return again
         if original_vis or not os.path.exists(bsp):
             return {'failed': 'vis: ' + q3map_reason(vis_log), 'log': vis_log, 'repaired': repaired, 'lifted': lifted, 'fixes': fixes,
                     'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
@@ -1307,6 +1344,9 @@ def extract(z, folder):
 
 
 def test_pk3(custom, options, quiet=False, wine=True):
+    global DECOMPILER
+    if getattr(options, 'decompiler', None):
+        DECOMPILER = os.path.abspath(options.decompiler)  # another build (comparisons)
     """decompiles, compiles and packs the maps of one custom pk3; returns a dict:
     built [(name, folder, bsp)], results [text], failures [(name, stage, reason, logs folder)],
     output (pk3 path or None), files, notes, work (work folder). Raises TestError for a
@@ -1359,6 +1399,15 @@ def test_pk3(custom, options, quiet=False, wine=True):
                     if 'failed' not in result or not portals:
                         break
                     say('    q3map failed with portals: again without portals')
+                if 'failed' in result and EXACT_POINTS_RETRY.search(result['failed']):
+                    # q3map's triangulation bug reacts to tiny changes of the brush planes: the plane
+                    # points written exactly on the planes (exact_plane_points) are another chance
+                    say('    failed in bsp: again with exact plane points')
+                    map_file = decompile(os.path.join(original, member), os.path.join(logs, 'decompile'), portals, exact_points=True)
+                    exact = compile_map(map_file, new.replace('.', '_'), logs, options, bsp_has_vis(os.path.join(original, member)))
+                    if 'failed' not in exact:
+                        result = exact
+                        result['exact_points'] = True
                 if 'failed' in result:
                     # the decompiler fixes may be what breaks this map: once more without them
                     say('    failed: again without the decompiler fixes (%s)' % ', '.join(DECOMPILER_FIXES))
@@ -1392,6 +1441,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
             results.append('%s -> %s: compiled, portals %s, %s%s' % (name, new, 'on' if portals else 'off', result['light'],
                            (', ' + result['vis'] if result['vis'] != 'vis' else '') +
                            (', ONLY WITHOUT THE DECOMPILER FIXES (%s): a fix breaks this map' % ', '.join(DECOMPILER_FIXES) if result.get('no_fixes') else '') +
+                           (', with exact plane points (it failed without)' if result.get('exact_points') else '') +
                            (', %d portals dropped by q3map (those doorways do not draw)' % result['dropped'] if portals and result['dropped'] else '') +
                            repair_summary(result) +
                            (', %d entities outside the sealed map kept from q3map and put back into the bsp' % result['strays'] if result.get('strays') else '')))
@@ -1411,7 +1461,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
 
 def default_options(**changes):
     options = argparse.Namespace(suffix='1', portals=False, full_vis=False, no_light=False, samplesize=16, extra=[], output=None, timeout=None,
-                                 bsp_timeout=None, no_limits=False)
+                                 bsp_timeout=None, no_limits=False, always_grid=False, decompiler=None)
     for key, value in changes.items():
         setattr(options, key, value)
     return options
@@ -1429,6 +1479,8 @@ def main():
     parser.add_argument('--timeout', type=float, default=60, metavar='MINUTES')
     parser.add_argument('--bsp-timeout', type=float, default=BSP_TIMEOUT, metavar='MINUTES')
     parser.add_argument('--no-limits', action='store_true')
+    parser.add_argument('--always-grid', action='store_true')
+    parser.add_argument('--decompiler', metavar='PATH')
     options = parser.parse_args()
     options.output = None
     options.timeout = options.timeout * 60

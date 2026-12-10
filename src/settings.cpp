@@ -289,6 +289,13 @@ int initialise_settings(Settings &settings, const char *filename)
         }
         lua_pop(lua_state, 1);
 
+        lua_getglobal(lua_state, "exact_plane_points");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.exact_plane_points = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
         lua_getglobal(lua_state, "seal_like_original");
         if (lua_isnumber(lua_state, -1))
         {

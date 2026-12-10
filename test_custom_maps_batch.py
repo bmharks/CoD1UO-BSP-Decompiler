@@ -51,6 +51,9 @@ options:
                      recompiled maps have no lightmaps)
   --portals          rebuild cell portals (falls back to none per map, see test_custom_map.py)
   --retry-failed     test the files in failed.log again
+  --always-grid      q3map bsp with the block grid from the start (by default -blocksize 0
+                     first and the grid as a retry, see test_custom_map.py)
+  --decompiler PATH  another bsp_decompiler build than bin/bsp_decompiler (comparisons)
   --keep             keep the work files of maps that pass too
 """
 import argparse
@@ -275,6 +278,8 @@ def main():
     parser.add_argument('--light', action='store_true')
     parser.add_argument('--portals', action='store_true')
     parser.add_argument('--retry-failed', action='store_true')
+    parser.add_argument('--always-grid', action='store_true')
+    parser.add_argument('--decompiler', metavar='PATH')
     parser.add_argument('--keep', action='store_true')
     args = parser.parse_args()
 
@@ -305,7 +310,8 @@ def main():
     # checks that stop everything (tools, paks, wine) before starting the workers
     single.prepare_wine()
     options = single.default_options(no_light=not args.light, portals=args.portals, output=output, timeout=args.timeout * 60,
-                                    bsp_timeout=args.bsp_timeout * 60, no_limits=args.no_limits)
+                                    bsp_timeout=args.bsp_timeout * 60, no_limits=args.no_limits, always_grid=args.always_grid,
+                                    decompiler=os.path.abspath(args.decompiler) if args.decompiler else None)
 
     counts = {'passed': 0, 'failed': 0, 'skipped': 0}
     started = time.time()

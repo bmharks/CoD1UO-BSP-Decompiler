@@ -47,5 +47,8 @@ snap_terrain = 1		-- CoD1: 1 moves terrain vertices within 0.35 units of a brush
 caulk_hidden_faces = 1	-- CoD1: 1 writes brush faces the original compile did not draw (no draw triangle
 						-- of their material on them) as caulk: hidden in the original too, and q3map
 						-- fails to triangulate many of them (thin sides of sheets, long strips)
+exact_plane_points = 0	-- 1 writes the points of sloped brush planes exactly on the plane (float values with
+						-- many decimals) instead of the face corners with 4 decimals. Each way q3map fails
+						-- on some maps that the other compiles; test_custom_map.py tries 1 when 0 fails
 weld_terrain = 1		-- CoD1: 1 welds terrain vertices of a surface closer than 0.5 units (rounded copies
 						-- of one point: q3map fails to triangulate the slivers between them)

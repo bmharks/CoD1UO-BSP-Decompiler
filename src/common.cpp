@@ -249,10 +249,12 @@ void write_brush(FILE *output, Position position1, Position position2, Position 
     bool caulk = (settings.caulk_brushes && settings.caulk_tool_brushes) || (settings.caulk_brushes && !is_tool);
     std::string name = map_texture_name(texture, settings, caulk);
 
+    // exact_plane_points: the points are float values on the plane, written exactly
+    std::string (*format)(double) = settings.exact_plane_points ? format_point : format_number;
     std::string p[9] = {
-        format_point(position1.x), format_point(position1.y), format_point(position1.z),
-        format_point(position2.x), format_point(position2.y), format_point(position2.z),
-        format_point(position3.x), format_point(position3.y), format_point(position3.z)
+        format(position1.x), format(position1.y), format(position1.z),
+        format(position2.x), format(position2.y), format(position2.z),
+        format(position3.x), format(position3.y), format(position3.z)
     };
 
     if (settings.map_version > 1)
