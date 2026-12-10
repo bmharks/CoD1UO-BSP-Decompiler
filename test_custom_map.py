@@ -5,7 +5,10 @@ usage: ./test_custom_map.py <custom.pk3> [options]
 
   --suffix S     appended to each map name (default 1): mp_custom -> mp_custom1
   --portals      rebuild the cell portals (map_portals = 1); a map that gets dropped
-                 portals or fails is compiled again without them
+                 portals or fails is compiled again without them. Without this option the
+                 map is one cell (portals only speed up drawing in the game); one with too
+                 many surfaces for one cell (MAX_WINDINGS_PER_CELL) is compiled again with
+                 portals
   --full-vis     full vis instead of vis -fast (slower, better culling)
   --no-light     skip flare (faster; the map has no lightmaps)
   --samplesize N lightmap sample size for q3map (default 16; 32 is tried if the lightmaps
@@ -1065,13 +1068,13 @@ def bsp_has_vis(path):
     return len(header) == 8 and struct.unpack('<I', header[:4])[0] > 1
 
 
-def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid=False):
+def compile_map(map_file, new_name, logs, options, original_vis=True):
     """compiles game/uo/maps/test/<new_name>.map; returns a status text or None if q3map failed
 
-    q3map runs with -blocksize 0 (no 1024 unit block grid; with it some large maps overflow the
-    vis data or a cell's windings). Without the grid one leaf can border too many others ("Leaf
-    with too many portals / faces" in vis: e.g. the empty space under the terrain of the whole
-    map), so then the map is compiled again with the grid (block_grid), as most originals were."""
+    q3map runs with its 1024 unit block grid, as the originals were compiled. With -blocksize 0
+    (used until 2026-12-09) the space under a map's terrain could be one leaf too large for vis
+    ("Leaf with too many portals"), and the script compiled such maps again with the grid; on a
+    sample of 36 maps the grid compiled 3 more (LS_Darkness, Mink_Night, mp_uo_janguru_fukuzei)."""
     maps = os.path.join(GAME, 'uo', 'maps', 'test')
     os.makedirs(maps, exist_ok=True)
     for old in glob.glob(os.path.join(maps, new_name + '.*')):
@@ -1088,9 +1091,9 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
     built, repaired, lifted, state, hangs = None, 0, 0, {}, 0
     for samplesize in sorted({options.samplesize, 32}):
         for attempt in range(MAX_REPAIRS + 1):
-            log = os.path.join(logs, '%sbsp_%d%s.log' % ('block_' if block_grid else '', samplesize, '_repair%d' % attempt if attempt else ''))
-            print('    q3map bsp (samplesize %d%s)...' % (samplesize, ', block grid' if block_grid else ''), flush=True)
-            run_tool('q3map.exe', ['-game', 'uo', '-samplesize', str(samplesize)] + ([] if block_grid else ['-blocksize', '0']) + [dos_map], log, bsp_timeout)
+            log = os.path.join(logs, 'bsp_%d%s.log' % (samplesize, '_repair%d' % attempt if attempt else ''))
+            print('    q3map bsp (samplesize %d)...' % samplesize, flush=True)
+            run_tool('q3map.exe', ['-game', 'uo', '-samplesize', str(samplesize), dos_map], log, bsp_timeout)
             leaks = bool(re.search(r'\*+ leaked \*+', open(log, errors='replace').read()))
             if not state.get('moves'):
                 state['leaked_unmoved'] = leaks  # the map leaks as decompiled (or after other repairs)
@@ -1124,31 +1127,14 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
         if built or not re.search(r'MAX_MAP_LIGHTING|lightmap allocation', open(log, errors='replace').read(), re.I):
             break
     if not built:
-        failed = {'failed': q3map_reason(log), 'log': log, 'repaired': repaired, 'lifted': lifted}
-        # the repairs did not reach it: q3map merges a face's pieces across the whole map without
-        # the block grid (carentan_mg's sky ceiling); with it, as the originals were compiled
-        if not block_grid and 'triangulation failed' in open(log, errors='replace').read():
-            print('    triangulation failed: again with the 1024 unit block grid', flush=True)
-            again = compile_map(map_file, new_name, logs, options, original_vis, True)
-            if 'failed' not in again:
-                again['vis'] += ' (block grid)' if again['vis'] == 'vis' else ''
-                return again
-        return failed
+        return {'failed': q3map_reason(log), 'log': log, 'repaired': repaired, 'lifted': lifted}
     text = open(built, errors='replace').read()
     dropped = text.count('has the same cell on both sides')
 
     print('    q3map vis%s...' % ('' if options.full_vis else ' -fast'), flush=True)
-    vis_log = os.path.join(logs, 'block_vis.log' if block_grid else 'vis.log')
+    vis_log = os.path.join(logs, 'vis.log')
     vis = 'vis'
     if run_tool('q3map.exe', ['-vis'] + ([] if options.full_vis else ['-fast']) + ['-game', 'uo', dos_map], vis_log, timeout) != 0 or 'TIMEOUT' in open(vis_log, errors='replace').read():
-        if not block_grid and re.search(r'Leaf with too many (portals|faces)', open(vis_log, errors='replace').read()):
-            print('    vis: a leaf with too many portals or faces: again with the 1024 unit block grid', flush=True)
-            again = compile_map(map_file, new_name, logs, options, original_vis, True)
-            if 'failed' in again:
-                again['failed'] = 'vis: %s (with the block grid: %s)' % (q3map_reason(vis_log), again['failed'])
-            else:
-                again['vis'] += ' (block grid)' if again['vis'] == 'vis' else ''
-            return again
         if original_vis or not os.path.exists(bsp):
             return {'failed': 'vis: ' + q3map_reason(vis_log), 'log': vis_log, 'repaired': repaired, 'lifted': lifted}
         # the original has no vis either (released leaking or not vised): the same in game

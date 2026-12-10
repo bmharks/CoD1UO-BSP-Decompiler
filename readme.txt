@@ -530,9 +530,10 @@ The test script also:
 - accepts a failed vis when the original BSP has no vis data either (lump 28
   empty or one cluster: released leaking or not vised), since the map then
   behaves the same in game;
-- compiles again with q3map's 1024 unit block grid (without -blocksize 0)
-  when vis stops with "Leaf with too many portals" or "Leaf with too many
-  faces"; the result then says "vis (block grid)". See to do item 1;
+- compiles with q3map's 1024 unit block grid since 2026-12-09 (before:
+  -blocksize 0, and again with the grid when vis stopped with "Leaf with too
+  many portals / faces" or the triangulation failed). See "Use -blocksize 0"
+  below;
 - gives one q3map bsp attempt 6 minutes (--bsp-timeout). Real bsp steps
   take seconds (median 8 s, longest seen 311 s); a longer one is q3map hung
   in the triangulation bug, which is stopped, repaired and compiled again.
@@ -1050,7 +1051,21 @@ Other things worth knowing
   (the top of their BSP tree splits at multiples of 1024), so the original
   does not tell which to use. Without the grid one leaf can border too many
   others, and vis stops with "Leaf with too many portals / faces": the test
-  script then compiles again with the grid.
+  script then compiled again with the grid.
+  CHANGED 2026-12-09: the test script now always compiles with the grid.
+  On 36 maps (20 random passing ones, 16 failing on cells or vis), bsp and
+  vis -fast without the script's repairs: 12 compiled with -blocksize 0 and
+  no portals, 13 with portals on, 14 with portals and the grid (LS_Darkness,
+  Mink_Night, mp_uo_janguru_fukuzei now compile; {CST}Hotel_final and
+  hq_dunkirk overflow the vis data, but their originals have no vis either,
+  which the script accepts). The grid alone does it: LS_Darkness compiles
+  with the grid and portals off. With portals and the grid the vis cluster
+  counts come out as in the originals (LS_Darkness 3687 for 3659, Brooklyn
+  1794 for 1774). Portals stay off by default (they only speed up drawing;
+  13 of the 36 originals have one cell); the script adds them when a map has
+  too many surfaces for one cell. Basrah drops 43 of its 299 rebuilt portals
+  (not the fitting: plain polygons drop 41; not lost geometry: sealing
+  behind every solid surface adds 4 brushes and changes nothing).
 - CoD1 patch collision lumps (BSP lumps 24-26, now read by the BSP library):
   lump 24 has 16 byte entries (material u16, flags u16, a u16, b u16,
   c u32, d u32). Flags 1 is terrain: a vertices from c in lump 25 (3 floats),
