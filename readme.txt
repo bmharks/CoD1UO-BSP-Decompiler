@@ -1152,8 +1152,13 @@ Moved, kept:
   still run out of lightmap space: those need -samplesize 32. The
   decompiler prints the original's sample size.
 - separate_touching_faces: a narrow face (at most 16 across) of a brush
-  pressed against a sky face is moved 0.25 into its brush. Only against
-  sky: the sky still seals behind the gap.
+  pressed against a sky face is moved 0.25 into its brush. The sky does
+  not always seal behind the gap: an outer wall's end against a sky wall
+  has the void beside it, and 14 maps leaked with the first version
+  (108_manoir, Streetswar, CT_Aztec, Hamlet_ctf, ...; vis: "LoadPortals:
+  couldn't read"). A face is moved only if the original's tree has no void
+  (cluster -1 without a brush) along any edge of its gap, probed every 8
+  units half a unit out; those four compile now.
 - approximate_curves, thin rods: curves at most 2.5 units across in two
   directions are not fitted approximately (they stay terrain), like V2's
   poles before. La_Breche_v1.1's ladder rails (2 units, the rungs meeting

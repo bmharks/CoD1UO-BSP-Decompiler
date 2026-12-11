@@ -6,6 +6,7 @@
 #include "texture_sizes.hpp"
 
 #include <set>
+#include <memory>
 #include <vector>
 #include <algorithm>
 #include <cstring>
@@ -6632,11 +6633,74 @@ namespace
         }
     };
 
+    // Point entities in the original's solid or outside space (a leaf of cluster -1) with no brush
+    // there: added to the BSP after it was compiled sealed (an entity editor), so q3map would find
+    // the decompiled map leaking from them and skip vis. Only for originals with vis: those were
+    // compiled sealed; one without vis may have leaked from the start. Also used to keep
+    // separate_touching_faces from opening the map to the void (SkyContacts).
+    class StrayEntityTest
+    {
+    public:
+        explicit StrayEntityTest(BSP_Handle *bsp) : tree(bsp), active(false)
+        {
+            const RawWord *vis = bsp->array<RawWord>(VISIBILITY);
+            if (!vis || bsp->size(VISIBILITY) < 2 || vis[0].value <= 1 || !bsp->size(NODES) || !bsp->size(LEAVES) ||
+                !bsp->size(PLANES) || !bsp->size(BRUSHES) || !bsp->size(BRUSHSIDES))
+            {
+                return;
+            }
+            std::vector<unsigned int> offsets = brushside_offsets(bsp);
+            if (offsets.back() > bsp->size(BRUSHSIDES))
+            {
+                return;
+            }
+            for (unsigned int b = 0; b < bsp->size(BRUSHES); b++)
+            {
+                std::vector<BrushPlane> planes;
+                brush_planes(bsp, b, offsets, planes);
+                if (planes.size() >= 6)
+                {
+                    brushes.push_back(planes);
+                }
+            }
+            active = true;
+        }
+
+        bool stray(const Position &p) const
+        {
+            if (!active || tree.cluster(p) >= 0)
+            {
+                return false;
+            }
+            const double ON = 0.1; // an entity on a brush face (a spawn on the floor) is in it
+            for (size_t b = 0; b < brushes.size(); b++)
+            {
+                bool inside = true;
+                for (size_t i = 0; i < brushes[b].size() && inside; i++)
+                {
+                    inside = dot(brushes[b][i].normal, p) - brushes[b][i].distance <= ON;
+                }
+                if (inside)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+    private:
+        OriginalTree tree;
+        std::vector<std::vector<BrushPlane> > brushes;
+        bool active;
+    };
+
     // A brush touching a face cuts a hole into it. The narrow end of a slab, plank or wall against
     // the sky gives a long thin hole, and q3map cannot triangulate the merged sky polygon around it
     // ("code bug: triangulation failed!", "Problem face"). Such faces (at most NARROW across) are
     // moved GAP into their brush, so they no longer touch the sky face (separate_touching_faces).
-    // Only against sky: the sky brushes still seal the map behind the gap, so it cannot leak.
+    // The gap can open the map to the void: the top of an outer wall under a sky ceiling has the
+    // void behind it (108_manoir, Streetswar: they leaked). A face is moved only if no end of its
+    // gap is in the original's void (StrayEntityTest); originals without vis are not checked.
     // test_custom_map.py did this at the polygons q3map reported (repair_sky_contact).
     class SkyContacts
     {
@@ -6668,7 +6732,7 @@ namespace
         }
 
         // moves the faces of a (not sky) brush that press against a sky face; returns how many
-        unsigned int separate(BSP_Handle *bsp, std::vector<BrushPlane> &planes) const
+        unsigned int separate(BSP_Handle *bsp, std::vector<BrushPlane> &planes, const StrayEntityTest &void_test) const
         {
             if (faces.empty() || planes.size() < 6)
             {
@@ -6704,6 +6768,29 @@ namespace
                         component(mins, a2) < component(face.mins, a2) - 0.01 || component(maxs, a2) > component(face.maxs, a2) + 0.01)
                     {
                         continue;
+                    }
+                    // the ends of the gap, half a unit past the brush, halfway into the gap
+                    double depth = value - ((i % 2) ? 1.0 : -1.0) * GAP * 0.5;
+                    // probed along each edge of the gap, every PROBE units and at its corners
+                    const double PROBE = 8.0;
+                    bool opens = false;
+                    for (int e = 0; e < 4 && !opens; e++)
+                    {
+                        int across = (e < 2) ? a1 : a2, along = (e < 2) ? a2 : a1;
+                        double low = component(mins, along) - 0.5, high = component(maxs, along) + 0.5;
+                        int steps = std::max(1, (int) ceil((high - low) / PROBE));
+                        for (int k = 0; k <= steps && !opens; k++)
+                        {
+                            double coordinates[3];
+                            coordinates[axis] = depth;
+                            coordinates[across] = (e % 2) ? component(maxs, across) + 0.5 : component(mins, across) - 0.5;
+                            coordinates[along] = low + (high - low) * k / steps;
+                            opens = void_test.stray(Position(coordinates[0], coordinates[1], coordinates[2]));
+                        }
+                    }
+                    if (opens)
+                    {
+                        break;
                     }
                     planes[i].distance -= GAP;
                     moved++;
@@ -7505,9 +7592,11 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
         }
 
         SkyContacts sky_contacts;
+        std::unique_ptr<StrayEntityTest> void_test;
         if (m == 0 && have_brushes && settings.map_brushes && settings.separate_touching_faces && settings.map_version == 1)
         {
             sky_contacts.build(bsp, model, offsets);
+            void_test.reset(new StrayEntityTest(bsp));
         }
 
         if (have_brushes && settings.map_brushes)
@@ -7529,7 +7618,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                 }
                 if (m == 0 && settings.separate_touching_faces && settings.map_version == 1)
                 {
-                    faces_separated += sky_contacts.separate(bsp, planes);
+                    faces_separated += sky_contacts.separate(bsp, planes, *void_test);
                 }
                 lookup.add(planes);
                 if (m == 0 && is_structural(material_contents(bsp, bsp->array<Brush>(BRUSHES)[b].material_id)))
@@ -7901,69 +7990,6 @@ void map_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, unsi
     (void) output;
     (void) settings;
     (void) entity_i;
-}
-
-namespace
-{
-    // Point entities in the original's solid or outside space (a leaf of cluster -1) with no brush
-    // there: added to the BSP after it was compiled sealed (an entity editor), so q3map would find
-    // the decompiled map leaking from them and skip vis. Only for originals with vis: those were
-    // compiled sealed; one without vis may have leaked from the start.
-    class StrayEntityTest
-    {
-    public:
-        explicit StrayEntityTest(BSP_Handle *bsp) : tree(bsp), active(false)
-        {
-            const RawWord *vis = bsp->array<RawWord>(VISIBILITY);
-            if (!vis || bsp->size(VISIBILITY) < 2 || vis[0].value <= 1 || !bsp->size(NODES) || !bsp->size(LEAVES) ||
-                !bsp->size(PLANES) || !bsp->size(BRUSHES) || !bsp->size(BRUSHSIDES))
-            {
-                return;
-            }
-            std::vector<unsigned int> offsets = brushside_offsets(bsp);
-            if (offsets.back() > bsp->size(BRUSHSIDES))
-            {
-                return;
-            }
-            for (unsigned int b = 0; b < bsp->size(BRUSHES); b++)
-            {
-                std::vector<BrushPlane> planes;
-                brush_planes(bsp, b, offsets, planes);
-                if (planes.size() >= 6)
-                {
-                    brushes.push_back(planes);
-                }
-            }
-            active = true;
-        }
-
-        bool stray(const Position &p) const
-        {
-            if (!active || tree.cluster(p) >= 0)
-            {
-                return false;
-            }
-            const double ON = 0.1; // an entity on a brush face (a spawn on the floor) is in it
-            for (size_t b = 0; b < brushes.size(); b++)
-            {
-                bool inside = true;
-                for (size_t i = 0; i < brushes[b].size() && inside; i++)
-                {
-                    inside = dot(brushes[b][i].normal, p) - brushes[b][i].distance <= ON;
-                }
-                if (inside)
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-    private:
-        OriginalTree tree;
-        std::vector<std::vector<BrushPlane> > brushes;
-        bool active;
-    };
 }
 
 void map_entities(BSP_Handle *bsp, FILE *output, const Settings &settings, unsigned int &entity_i, std::list<Entity> &entities)
