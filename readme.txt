@@ -685,6 +685,37 @@ MAX_MAP_DRAW_INDEXES (11 vs 4); cod1bsp writes about 23 % fewer brushes.
 Study how it builds brushes (start with mp_kkf, which only it passes) and
 bring the idea, not its GPL code, into our decompiler.
 
+Future work (later, not for 1.0): a repair tool for mappers. The repairs
+that need q3map's report of where it fails (terrain lifts, brush face moves,
+strip and quad removal; see "Repairs moved from the test script into the
+decompiler") only run in test_custom_map.py, on Linux with wine and its
+folder layout. A small standalone tool (Windows native) could run the
+mapper's own q3map on a decompiled .map, read its log and patch the .map
+the same way, until it compiles.
+
+Open decompiler bugs (2026-12-11; with the stock compile, no script repairs):
+- island_assault_raw: approximate curves of a rail about 8 units across
+  (x -4033, y 1301-1473, z 139-148; curves 30, 31, 35, 37) where q3map fails
+  to triangulate (-4027 1305-1470 143). The same family as La_Breche_v1.1's
+  ladder rails (2 units, now thin rods, compiled), but too thick for that
+  rule. Compiles with approximate_curves = 0.
+- de_piranesi: compiles only with drop_sliver_faces = 0, but none of the 46
+  dropped faces is near the failure: a sky face at z 2241.5 (x -2959 to
+  3191) that q3map merges through one shared corner (2773.75 1027.75 is in
+  the polygon twice). Chaotic (a change elsewhere moves q3map's splits), not
+  a bug of the fix; the merged sky polygon is the thing to look at.
+- Lightmap space: in the stock baseline 48 maps ran out of lightmaps
+  (MAX_MAP_LIGHTING, at most 21; "Lightmap allocation failed") whose
+  originals used as few as 4. The recompiled map needs far more lightmap
+  space than the original. face_sample_sizes fixes those lit coarser than
+  16; for the rest find what else gets lightmaps (surfaces the original did
+  not light, larger faces than the original's, patches) before advising
+  -samplesize 32.
+- NN_LFMjump (plane recovery of angled window faces), fortyville_ru (long
+  terrain fans), mp_maaloy_final (a floor polygon running back over itself),
+  germandock (hang or slow), the La_Breche poles' original handling, and
+  removing shared_plane_points: see item 6 and 7 below.
+
 1. vis: "Leaf with too many portals" (60) and "Leaf with too many faces" (8)
    FIXED in the test script (not the decompiler). Cause, on Algiers_Final_v2:
    the map's ground is terrain, which does not seal for the BSP; the walls
@@ -944,12 +975,15 @@ bring the idea, not its GPL code, into our decompiler.
        (its rounded vertices nearly in a line); as terrain it compiles.
        TO LOOK AT LATER: how the original compile handled these poles (its
        draw triangles of them, whether they are cut at z 490 / 506 there).
+       2026-12-11: compiles with the fixes on: curves this thin are no
+       longer fitted approximately (thin_rod), they stay terrain.
      - fortyville_ru: no single fix; the failing face is terrain written as
        long fans from one vertex (5263.25 -4760 217) to points 300+ units
        away. The clean terrain grids (6a) may fix it.
      - mp_maaloy_final: no single fix; q3map merges a large floor face at
        z = -1216 into a polygon that runs back over itself. Not looked at.
-     - debrecen_d: MAX_MAP_DRAW_INDEXES (see above).
+     - debrecen_d: MAX_MAP_DRAW_INDEXES (see above). 2026-12-11: compiles
+       with the fixes on (dense grids are written as draw triangles).
    - NN_LFMjump: fails either way (with the fixes, q3map times out after the
      script's repairs); its first failure is a 0.1 unit sliver between two
      angled window faces whose recovered planes meet at slightly different
@@ -1127,6 +1161,10 @@ Moved, kept:
 - Large maps (over 95000 drawn triangles) with map_portals = 0 get a hint:
   MAX_WINDINGS_PER_CELL was seen from 97000 on, but maps up to 168000
   compile without portals, so portals are not switched on by size.
+- Two more hints: an original without vis (released leaking or not vised:
+  a leak or vis failure of the recompile is then like the original), and
+  an original using 19 or more of q3map's 21 lightmaps (-samplesize 32 if
+  q3map runs out). The BSP library reads the CoD1 lightmap lump (1) for it.
 
 Tried, removed (they need q3map's report of where it fails):
 - Lifting the middle vertex of every terrain triangle thinner than 1 (or

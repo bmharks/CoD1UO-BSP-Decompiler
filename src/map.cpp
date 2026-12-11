@@ -7845,6 +7845,25 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     {
         printf("    %u terrain patches of slivers only dropped (thinner than %g units)\n", sliver_patches_dropped, SLIVER_HEIGHT);
     }
+    if (settings.map_version == 1 && bsp->cod_version == 1)
+    {
+        // a map released without vis (compiled leaking, or not vised): a leak or a vis failure
+        // of the recompiled map is then like the original, not something the decompile broke
+        const RawWord *vis = bsp->array<RawWord>(VISIBILITY);
+        if (!vis || bsp->size(VISIBILITY) < 2 || vis[0].value <= 1)
+        {
+            printf("    the original has no vis (released leaking or not vised): if q3map finds the map leaking or\n"
+                   "      vis fails, that is like the original\n");
+        }
+        // q3map holds at most 21 lightmaps of 512 x 512 (MAX_MAP_LIGHTING, 16 MB); the recompiled map
+        // easily needs a little more than the original
+        double lightmaps = bsp->size(LIGHTMAPS) * 4.0 / (512.0 * 512.0 * 3.0);
+        if (lightmaps >= 19.0)
+        {
+            printf("    the original uses %.0f of the 21 lightmaps q3map allows: if it stops with MAX_MAP_LIGHTING or\n"
+                   "      \"Lightmap allocation failed\", compile with -samplesize 32\n", lightmaps);
+        }
+    }
     // with map_portals = 0 the recompiled map is one cell; large maps hold more surfaces than q3map
     // allows in one (MAX_WINDINGS_PER_CELL, seen from 97000 drawn triangles of the original on;
     // many larger maps compile though, so portals are not turned on by themselves)
@@ -7895,7 +7914,7 @@ namespace
     public:
         explicit StrayEntityTest(BSP_Handle *bsp) : tree(bsp), active(false)
         {
-            const VisibilityWord *vis = bsp->array<VisibilityWord>(VISIBILITY);
+            const RawWord *vis = bsp->array<RawWord>(VISIBILITY);
             if (!vis || bsp->size(VISIBILITY) < 2 || vis[0].value <= 1 || !bsp->size(NODES) || !bsp->size(LEAVES) ||
                 !bsp->size(PLANES) || !bsp->size(BRUSHES) || !bsp->size(BRUSHSIDES))
             {

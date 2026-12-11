@@ -226,8 +226,9 @@ namespace BSP
         void write(FILE *output) const;
     };
 
-    // CoD1 lump 28, read as words: cluster count, bytes per row, then the rows
-    struct VisibilityWord
+    // a lump read as plain 32 bit words (CoD1 visibility: cluster count, bytes per row, then the
+    // rows; lightmaps: their size)
+    struct RawWord
     {
         int value;
 

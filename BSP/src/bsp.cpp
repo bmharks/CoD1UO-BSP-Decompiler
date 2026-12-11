@@ -111,6 +111,7 @@ namespace BSP
         cod_size = 33;
 
         lump_reference[ 0] = MATERIALS;
+        lump_reference[ 1] = LIGHTMAPS;
         lump_reference[ 2] = PLANES;
         lump_reference[ 3] = BRUSHSIDES;
         lump_reference[ 4] = BRUSHES;
@@ -177,7 +178,8 @@ namespace BSP
         lumps[PATCHCOLLISIONVERTICES] = new Lump<PatchCollisionVertex>;
         lumps[PATCHCOLLISIONINDICES] =  new Lump<PatchCollisionIndex>;
         lumps[MODELS] =             new Lump<Model>;
-        lumps[VISIBILITY] =         new Lump<VisibilityWord>;
+        lumps[VISIBILITY] =         new Lump<RawWord>;
+        lumps[LIGHTMAPS] =          new Lump<RawWord>;
         lumps[ENTITIES] =           new Lump<Entity>;
     }
 
