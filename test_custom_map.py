@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Decompile and recompile the maps of a custom .pk3 (one made by a mapper) for testing.
 
-usage: ./test_custom_map.py <custom.pk3> [options]
+usage: ./test_custom_map.py <custom.pk3> [options]          (Linux)
+       py test_custom_map.py <custom.pk3> [options]         (Windows)
 
   --suffix S     appended to each map name (default 1): mp_custom -> mp_custom1
   --portals      rebuild the cell portals (map_portals = 1); a map that gets dropped
@@ -27,6 +28,8 @@ usage: ./test_custom_map.py <custom.pk3> [options]
   --decompiler P another bsp_decompiler build than bin/bsp_decompiler (for comparisons)
   --with P.pk3   another .pk3 the map takes textures, shaders or models from (e.g. a texture
                  pack); can be given more than once. Used for compiling only, not packed.
+  --game FOLDER  the installed game (e.g. "C:\\Program Files (x86)\\Call of Duty"): its main
+                 and uo folders are read instead of paks/ and paks/uo/
 
 For each BSP in the .pk3 (maps/*.bsp, maps/mp/*.bsp) it:
   1. decompiles it with bin/bsp_decompiler (texture sizes from paks/, paks/uo/ and the custom pk3)
@@ -45,13 +48,18 @@ For each BSP in the .pk3 (maps/*.bsp, maps/mp/*.bsp) it:
      The original map stays in it, so both can be loaded and compared:
      /devmap <name> and /devmap <name><suffix>.
 
-Needs: bin/bsp_decompiler (make), wine, the game's .pk3 files in paks/ (main) and paks/uo/
-(United Offensive, including the localized_english paks), and the mod tools in
-custom_test/Call of Duty/uotools/bin (q3map.exe, flare.exe, flare.cfg, msvc*.dll) and
-custom_test/Call of Duty/uo/shadertypes. A wine prefix is made in custom_test/wineprefix on first use.
+Needs: the decompiler (Linux: bin/bsp_decompiler, from make; Windows: bin/BSP Decompiler.exe),
+Python 3.8 or later, the game's .pk3 files in paks/ (main) and paks/uo/ (United Offensive,
+including the localized_english paks) or the game folder given with --game, and the mod tools
+in custom_test/Call of Duty/uotools/bin (q3map.exe, flare.exe, flare.cfg, msvc*.dll) and
+custom_test/Call of Duty/uo/shadertypes.
+Linux: the tools run under wine; a wine prefix is made in custom_test/wineprefix on first use.
+Windows: the tools run directly. The game folder for them gets hard links to the game's .pk3
+files (copies when the game is on another drive; made once) and junctions for folders, so no
+administrator rights are needed.
 
 Work files (decompiled .map, compile logs) are in custom_test/<pk3 name>/; the compiler's
-game folder is "custom_test/Call of Duty" (drive K: in wine is custom_test;
+game folder is "custom_test/Call of Duty" (under wine drive K: is custom_test;
 custom_test/game is a link to it for flare).
 """
 import argparse
@@ -66,16 +74,76 @@ import sys
 import zipfile
 import zlib
 
+WINDOWS = os.name == 'nt'  # Windows: the tools run directly; elsewhere under wine
 REPO = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(REPO, 'custom_test')
 GAME = os.path.join(WORK, 'Call of Duty')  # q3map wants 'Call of Duty' in the path
 GAME_LINK = os.path.join(WORK, 'game')  # flare wants 'game' in the path: a link to it
 TOOLS = os.path.join(GAME, 'uotools', 'bin')
 PREFIX = os.path.join(WORK, 'wineprefix')
-PAKS = os.path.join(REPO, 'paks')
-DECOMPILER = os.path.join(REPO, 'bin', 'bsp_decompiler')
-DOS_GAME = 'K:\\Call of Duty'
-DOS_FLARE_GAME = 'K:\\game'
+PAKS = os.path.join(REPO, 'paks')  # the game's main .pk3 files ...
+PAKS_UO = os.path.join(PAKS, 'uo')  # ... and United Offensive's (see use_game_folder)
+DECOMPILER = os.path.join(REPO, 'bin', 'BSP Decompiler.exe' if WINDOWS else 'bsp_decompiler')
+DECOMPILER_COPY = 'bsp_decompiler.exe' if WINDOWS else 'bsp_decompiler'  # its name in a decompile folder
+# the game folder as the tools see it: wine's drive K: is custom_test
+DOS_GAME = GAME if WINDOWS else 'K:\\Call of Duty'
+DOS_FLARE_GAME = GAME_LINK if WINDOWS else 'K:\\game'
+
+
+def use_game_folder(folder):
+    """the game's .pk3 files from an installed game (its main and uo folders) instead of paks/"""
+    global PAKS, PAKS_UO
+    PAKS, PAKS_UO = os.path.join(folder, 'main'), os.path.join(folder, 'uo')
+    if not os.path.isdir(PAKS):
+        fail('%s is not a Call of Duty folder (it has no main folder)' % folder)
+
+
+# ---- links: symlinks; on Windows (where those need administrator rights) junctions for
+# folders and hard links for files, or copies across drives ----
+
+def make_link(target, link):
+    """link -> target (a relative target is relative to the link's folder)"""
+    if not WINDOWS:
+        os.symlink(target, link)
+        return
+    target = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(link)), target))
+    if os.path.isdir(target):
+        subprocess.run(['cmd', '/c', 'mklink', '/J', link, target], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.link(target, link)
+        except OSError:
+            shutil.copy2(target, link)
+
+
+def is_link(path):
+    """a link made by make_link (on Windows: a junction; files are hard links, see sync_pk3s)"""
+    return os.path.islink(path) or (WINDOWS and getattr(os.path, 'isjunction', lambda p: False)(path))
+
+
+def remove_link(path):
+    if WINDOWS and os.path.isdir(path):
+        os.rmdir(path)  # a junction: removes the link, not the folder it points to
+    else:
+        os.remove(path)
+
+
+def sync_pk3s(folder, source):
+    """folder gets a link to each .pk3 of source, and no other .pk3 (POSIX: those links; Windows:
+    hard links or copies, kept while the same size as the game's file)"""
+    wanted = {os.path.basename(p): p for p in glob.glob(os.path.join(source, '*.pk3'))}
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        if not name.lower().endswith('.pk3'):
+            continue
+        if WINDOWS:
+            if os.path.isfile(path) and (name not in wanted or os.path.getsize(path) != os.path.getsize(wanted[name])):
+                os.remove(path)
+        elif os.path.islink(path):
+            os.remove(path)
+    for name, pk3 in sorted(wanted.items()):
+        if not os.path.lexists(os.path.join(folder, name)):
+            make_link(pk3, os.path.join(folder, name))
 ITEMS = WORK  # work folders of the pk3s: <ITEMS>/<pk3 name>
 
 
@@ -88,8 +156,8 @@ def use_job_folder(index):
     root = os.path.join(WORK, 'jobs', str(index))
     GAME = os.path.join(root, 'Call of Duty')
     GAME_LINK = os.path.join(root, 'game')
-    DOS_GAME = 'K:\\jobs\\%d\\Call of Duty' % index
-    DOS_FLARE_GAME = 'K:\\jobs\\%d\\game' % index
+    DOS_GAME = GAME if WINDOWS else 'K:\\jobs\\%d\\Call of Duty' % index
+    DOS_FLARE_GAME = GAME_LINK if WINDOWS else 'K:\\jobs\\%d\\game' % index
     ITEMS = os.path.join(root, 'work')
     os.makedirs(os.path.join(GAME, 'uo'), exist_ok=True)
     os.makedirs(os.path.join(GAME, 'main'), exist_ok=True)
@@ -97,7 +165,7 @@ def use_job_folder(index):
     for link, target in ((os.path.join(GAME, 'uotools'), os.path.join(shared, 'uotools')),
                          (os.path.join(GAME, 'uo', 'shadertypes'), os.path.join(shared, 'uo', 'shadertypes'))):
         if not os.path.lexists(link):
-            os.symlink(target, link)
+            make_link(target, link)
 LINK_PREFIX = 'zzz_test_'  # the custom pk3 in the compiler's uo folder: read last, wins
 
 
@@ -130,34 +198,29 @@ def setup(custom_pk3, extra_pk3s, wine=True):
     if not os.path.isdir(os.path.join(GAME, 'uo', 'shadertypes')):
         fail('%s is missing (the shadertypes folder of the UO mod tools)' % os.path.join(GAME, 'uo', 'shadertypes'))
     if not os.path.isfile(DECOMPILER):
-        fail('%s is missing: run make first' % DECOMPILER)
+        fail('%s is missing: %s' % (DECOMPILER, 'it comes with the release' if WINDOWS else 'run make first'))
     if not glob.glob(os.path.join(PAKS, '*.pk3')):
-        fail('no .pk3 files in %s' % PAKS)
-    if not shutil.which('wine'):
+        fail('no .pk3 files in %s (copy the game\'s there, or give the game folder with --game)' % PAKS)
+    if not WINDOWS and not shutil.which('wine'):
         fail('wine is not installed')
 
     # the compiler's game folder: links to the game's pk3 files, and the custom pk3 last
-    for sub, source in (('main', PAKS), ('uo', os.path.join(PAKS, 'uo'))):
+    for sub, source in (('main', PAKS), ('uo', PAKS_UO)):
         folder = os.path.join(GAME, sub)
         os.makedirs(folder, exist_ok=True)
-        for name in os.listdir(folder):
-            path = os.path.join(folder, name)
-            if os.path.islink(path) and name.lower().endswith('.pk3'):
-                os.remove(path)
-        for pk3 in sorted(glob.glob(os.path.join(source, '*.pk3'))):
-            os.symlink(pk3, os.path.join(folder, os.path.basename(pk3)))
+        sync_pk3s(folder, source)
     os.makedirs(os.path.join(GAME, 'uo', 'scripts'), exist_ok=True)
     cfg = os.path.join(GAME, 'main', 'default.cfg')
     if not os.path.exists(cfg):
         open(cfg, 'w').write('// placeholder config for the light compiler\n')
-    os.symlink(os.path.abspath(custom_pk3), os.path.join(GAME, 'uo', LINK_PREFIX + os.path.basename(custom_pk3)))
+    make_link(os.path.abspath(custom_pk3), os.path.join(GAME, 'uo', LINK_PREFIX + os.path.basename(custom_pk3)))
     for i, extra in enumerate(extra_pk3s):
         # read before the custom pk3, after the game's
-        os.symlink(os.path.abspath(extra), os.path.join(GAME, 'uo', 'zzy_with%02d_%s' % (i, os.path.basename(extra))))
+        make_link(os.path.abspath(extra), os.path.join(GAME, 'uo', 'zzy_with%02d_%s' % (i, os.path.basename(extra))))
     if not os.path.lexists(GAME_LINK):
-        os.symlink('Call of Duty', GAME_LINK)
+        make_link('Call of Duty', GAME_LINK)
 
-    if wine:
+    if wine and not WINDOWS:
         prepare_wine()
 
 
@@ -185,9 +248,9 @@ def install_shadertypes(original):
                 os.remove(path)
         os.remove(ADDED_SHADERTYPES)
     private = os.path.abspath(target) != os.path.abspath(SHARED_SHADERTYPES)  # a job folder's (a link)
-    if private and not os.path.islink(target):
+    if private and not is_link(target):
         shutil.rmtree(target)  # the last test's own folder
-        os.symlink(SHARED_SHADERTYPES, target)
+        make_link(SHARED_SHADERTYPES, target)
 
     stock = {n.lower() for n in os.listdir(shared_world)} if os.path.isdir(shared_world) else set()
     found = {}  # name.stype (lower case): path, world/ first
@@ -205,14 +268,14 @@ def install_shadertypes(original):
         return []
     if private:
         # a world folder of this job's own: links to the stock types plus the pk3's
-        os.remove(target)
+        remove_link(target)
         world = os.path.join(target, 'world')
         os.makedirs(world)
         for category in os.listdir(SHARED_SHADERTYPES):
             if category != 'world':
-                os.symlink(os.path.join(SHARED_SHADERTYPES, category), os.path.join(target, category))
+                make_link(os.path.join(SHARED_SHADERTYPES, category), os.path.join(target, category))
         for name in os.listdir(shared_world):
-            os.symlink(os.path.join(shared_world, name), os.path.join(world, name))
+            make_link(os.path.join(shared_world, name), os.path.join(world, name))
     else:
         world = shared_world
     for key, path in sorted(found.items()):
@@ -225,6 +288,8 @@ def install_shadertypes(original):
 
 
 def prepare_wine():
+    if WINDOWS:
+        return  # the tools run directly
     # wine prefix with drive K: on custom_test (the light compiler wants a "game" folder in the path)
     if not os.path.isdir(os.path.join(PREFIX, 'dosdevices')):
         print('making the wine prefix (first run only)...')
@@ -243,6 +308,13 @@ def prepare_wine():
 def kill_processes(text):
     """kills the processes whose command line contains text (a timed out tool of this job;
     wineserver -k would stop the other jobs' tools too)"""
+    if WINDOWS:
+        script = ('Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne %d -and $_.CommandLine -and '
+                  '$_.CommandLine.Contains($env:KILL_TEXT) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force '
+                  '-ErrorAction SilentlyContinue }' % os.getpid())
+        subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script], env=dict(os.environ, KILL_TEXT=text),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
     for pid in os.listdir('/proc'):
         if not pid.isdigit() or int(pid) == os.getpid():
             continue
@@ -259,6 +331,18 @@ def kill_processes(text):
 
 def run_tool(exe, args, log, timeout, workdir=None):
     workdir = workdir or DOS_GAME + '\\uotools\\bin'
+    if WINDOWS:
+        with open(log, 'w') as out:
+            try:
+                code = subprocess.run([os.path.join(DOS_GAME, 'uotools', 'bin', exe)] + args, cwd=workdir, stdout=out, stderr=subprocess.STDOUT,
+                                      timeout=timeout).returncode  # killed by subprocess on the timeout
+            except subprocess.TimeoutExpired:
+                out.write('\nTIMEOUT after %d s\n' % timeout)
+                return -1
+            if code & 0xffffffff >= 0xc0000000:
+                # a crash (the triangulation's): an exception code, said in the log like wine does (q3map_reason)
+                out.write('\nUnhandled exception: code %08x\n' % (code & 0xffffffff))
+            return code
     command = ['wine', 'start', '/wait', '/b', '/d', workdir, DOS_GAME + '\\uotools\\bin\\' + exe] + args
     with open(log, 'w') as out:
         try:
@@ -268,6 +352,13 @@ def run_tool(exe, args, log, timeout, workdir=None):
             kill_processes(args[-1])  # the map path: unique to this job and map
             out.write('\nTIMEOUT after %d s\n' % timeout)
             return -1
+
+
+if WINDOWS:
+    # no "has stopped working" dialog when a tool crashes (q3map does, in the triangulation): it would
+    # wait for a click until the timeout. The tools inherit this process's error mode.
+    import ctypes
+    ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)  # FAILCRITICALERRORS, NOGPFAULTERRORBOX, NOOPENFILEERRORBOX
 
 
 # decompiler settings of fixes that change the output of every map; a map that fails with them is
@@ -291,7 +382,7 @@ EXACT_POINTS_RETRY = re.compile(r'^(?!vis:).*(triangulation failed|Problem face|
 def decompile(bsp, folder, portals, fixes=True, exact_points=False, strays=True, sky_faces=False):
     """bsp -> .map with bin/bsp_decompiler; returns the .map path"""
     os.makedirs(folder, exist_ok=True)
-    shutil.copy(DECOMPILER, os.path.join(folder, 'bsp_decompiler'))
+    shutil.copy(DECOMPILER, os.path.join(folder, DECOMPILER_COPY))
     settings = open(os.path.join(REPO, 'bin', 'settings.lua')).read()
     settings = re.sub(r'^pause\s*=\s*\d+', 'pause = 0', settings, flags=re.M)
     settings = re.sub(r'^game_path\s*=\s*"[^"]*"', 'game_path = "%s"' % os.path.join(GAME, 'main'), settings, flags=re.M)
@@ -309,8 +400,9 @@ def decompile(bsp, folder, portals, fixes=True, exact_points=False, strays=True,
     log = os.path.join(folder, 'decompile.log')
     with open(log, 'w') as out:
         try:
-            code = subprocess.run(['./bsp_decompiler', os.path.abspath(bsp)], cwd=folder, stdout=out, stderr=subprocess.STDOUT, timeout=1800,
-                                  preexec_fn=limit_decompiler_memory).returncode
+            # no memory limit on Windows (preexec_fn is POSIX only)
+            code = subprocess.run([os.path.join(folder, DECOMPILER_COPY), os.path.abspath(bsp)], cwd=folder, stdout=out, stderr=subprocess.STDOUT,
+                                  timeout=1800, **({} if WINDOWS else {'preexec_fn': limit_decompiler_memory})).returncode
         except subprocess.TimeoutExpired:
             code = 'timeout after 1800 s'
     written = glob.glob(os.path.join(folder, 'data', '*.map'))
@@ -1189,7 +1281,7 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
 def game_index():
     """the game's own files (main, then uo overriding), for the single player _load scripts"""
     index = {}
-    for pk3 in sorted(glob.glob(os.path.join(PAKS, '*.pk3'))) + sorted(glob.glob(os.path.join(PAKS, 'uo', '*.pk3'))):
+    for pk3 in sorted(glob.glob(os.path.join(PAKS, '*.pk3'))) + sorted(glob.glob(os.path.join(PAKS_UO, '*.pk3'))):
         with zipfile.ZipFile(pk3) as z:
             for n in z.namelist():
                 if not n.endswith('/'):
@@ -1295,13 +1387,15 @@ def extract(z, folder):
 
 
 def test_pk3(custom, options, quiet=False, wine=True):
-    global DECOMPILER
-    if getattr(options, 'decompiler', None):
-        DECOMPILER = os.path.abspath(options.decompiler)  # another build (comparisons)
     """decompiles, compiles and packs the maps of one custom pk3; returns a dict:
     built [(name, folder, bsp)], results [text], failures [(name, stage, reason, logs folder)],
     output (pk3 path or None), files, notes, work (work folder). Raises TestError for a
     problem with the archive or the setup."""
+    global DECOMPILER
+    if getattr(options, 'decompiler', None):
+        DECOMPILER = os.path.abspath(options.decompiler)  # another build (comparisons)
+    if getattr(options, 'game', None):
+        use_game_folder(os.path.abspath(options.game))  # here, not in main: batch workers are new processes on Windows
     custom = os.path.abspath(custom)
     if not zipfile.is_zipfile(custom):
         fail('%s is not a .pk3 (zip) file' % custom, 'archive')
@@ -1412,7 +1506,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
                            (', %d entities outside the sealed map kept from q3map and put back into the bsp' % result['strays'] if result.get('strays') else '')))
     finally:
         for link in glob.glob(os.path.join(GAME, 'uo', 'zz[yz]_*.pk3')):
-            if os.path.islink(link):
+            if os.path.islink(link) or WINDOWS:  # Windows: hard links or copies, made by setup
                 os.remove(link)
 
     output, files, notes = None, [], []
@@ -1426,7 +1520,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
 
 def default_options(**changes):
     options = argparse.Namespace(suffix='1', portals=False, full_vis=False, no_light=False, samplesize=16, extra=[], output=None, timeout=None,
-                                 bsp_timeout=None, no_limits=False, always_grid=False, decompiler=None, stock=False)
+                                 bsp_timeout=None, no_limits=False, always_grid=False, decompiler=None, stock=False, game=None)
     for key, value in changes.items():
         setattr(options, key, value)
     return options
@@ -1447,6 +1541,7 @@ def main():
     parser.add_argument('--always-grid', action='store_true')
     parser.add_argument('--stock', action='store_true')
     parser.add_argument('--decompiler', metavar='PATH')
+    parser.add_argument('--game', metavar='FOLDER')
     options = parser.parse_args()
     options.output = None
     options.timeout = options.timeout * 60

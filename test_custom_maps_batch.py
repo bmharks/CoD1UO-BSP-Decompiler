@@ -2,6 +2,7 @@
 """Test decompiling and recompiling every single multiplayer map in a folder of custom maps.
 
 usage: ./test_custom_maps_batch.py [folder] [options]      (folder: maps/ in this repo)
+       py test_custom_maps_batch.py [folder] [options]     (Windows)
 
 Each .pk3 (or .zip) in the folder is checked first, and skipped, with the reason written to
 skipped.log, if it is:
@@ -56,6 +57,7 @@ options:
   --stock            compile as a mapper would: stock q3map, once, no repairs or retries
   --decompiler PATH  another bsp_decompiler build than bin/bsp_decompiler (comparisons)
   --keep             keep the work files of maps that pass too
+  --game FOLDER      the installed game: its main and uo folders instead of paks/ and paks/uo/
 """
 import argparse
 import glob
@@ -184,18 +186,55 @@ def stop_tools(index=None):
 def watch_main(main_pid, index):
     """in a worker: when the main process is gone (interrupted, closed, killed), stops this
     job's tools and the worker, instead of finishing the map for nobody"""
+    if single.WINDOWS:
+        return  # the job object of the main process (kill_with_main) stops the workers and their tools
     import threading
     def watch():
         while True:
             time.sleep(2)
             try:
-                os.kill(main_pid, 0)
+                os.kill(main_pid, 0)  # (on Windows this would end the process)
             except ProcessLookupError:
                 stop_tools(index)
                 os._exit(1)
             except OSError:
                 pass
     threading.Thread(target=watch, daemon=True).start()
+
+
+def kill_with_main():
+    """Windows: puts this process into a job object that ends every process in it when this one
+    ends (closed, killed or interrupted): the workers and their q3map / flare / decompiler are
+    started in it too"""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64), ('LimitFlags', wintypes.DWORD),
+                    ('MinimumWorkingSetSize', ctypes.c_size_t), ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                    ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD), ('SchedulingClass', wintypes.DWORD)]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in ('ReadOperationCount', 'WriteOperationCount', 'OtherOperationCount',
+                                                   'ReadTransferCount', 'WriteTransferCount', 'OtherTransferCount')]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [('BasicLimitInformation', BasicLimits), ('IoInfo', IoCounters), ('ProcessMemoryLimit', ctypes.c_size_t),
+                    ('JobMemoryLimit', ctypes.c_size_t), ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+    job = kernel32.CreateJobObjectW(None, None)
+    limits = ExtendedLimits()
+    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not job or not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) or \
+            not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+        print('note: could not tie the jobs to this window (error %d); after closing it, end leftover q3map.exe in the Task Manager'
+              % ctypes.get_last_error(), flush=True)
+    kill_with_main.job = job  # the handle stays open while this process lives
 
 
 def worker_init(indexes, main_pid):
@@ -239,8 +278,8 @@ def worker_test(f, pk3, name, options, keep, failed_dir):
         shutil.rmtree(target, ignore_errors=True)
         if os.path.isdir(work):
             shutil.move(work, target)
-            for copy in glob.glob(os.path.join(target, '*', 'decompile', 'bsp_decompiler')):
-                os.remove(copy)  # 8 MB each; bin/bsp_decompiler is the same
+            for copy in glob.glob(os.path.join(target, '*', 'decompile', single.DECOMPILER_COPY)):
+                os.remove(copy)  # 8 MB each; the one in bin/ is the same
         return f, name, 'failed', [(m, stage, reason, target) for m, stage, reason, _ in failures]
     if not keep:
         shutil.rmtree(work, ignore_errors=True)
@@ -283,7 +322,10 @@ def main():
     parser.add_argument('--stock', action='store_true')
     parser.add_argument('--decompiler', metavar='PATH')
     parser.add_argument('--keep', action='store_true')
+    parser.add_argument('--game', metavar='FOLDER')
     args = parser.parse_args()
+    if single.WINDOWS:
+        kill_with_main()
 
     results = os.path.abspath(args.results)
     output = os.path.abspath(args.output or os.path.join(results, 'output'))
@@ -313,7 +355,8 @@ def main():
     single.prepare_wine()
     options = single.default_options(no_light=not args.light, portals=args.portals, output=output, timeout=args.timeout * 60,
                                     bsp_timeout=args.bsp_timeout * 60, no_limits=args.no_limits, always_grid=args.always_grid, stock=args.stock,
-                                    decompiler=os.path.abspath(args.decompiler) if args.decompiler else None)
+                                    decompiler=os.path.abspath(args.decompiler) if args.decompiler else None,
+                                    game=os.path.abspath(args.game) if args.game else None)
 
     counts = {'passed': 0, 'failed': 0, 'skipped': 0}
     started = time.time()
@@ -355,8 +398,9 @@ def main():
     import signal
     def stop(signum, frame):
         raise KeyboardInterrupt
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, stop)
+    for name in ('SIGTERM', 'SIGHUP', 'SIGBREAK'):  # SIGHUP: POSIX only, SIGBREAK: Windows only
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
 
     submitted = 0
     try:

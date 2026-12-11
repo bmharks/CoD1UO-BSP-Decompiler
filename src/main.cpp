@@ -2,7 +2,7 @@
 #include <cstdio>
 #include <ctime>
 
-#include <boost/filesystem.hpp>
+#include <filesystem>
 #include <bsp/bsp.hpp>
 
 #include "console.hpp"
@@ -39,10 +39,10 @@ int main(int argc, char *argv[])
     root_path = root_path.substr(0, root_path.find_last_of("/\\") + 1);
 
     std::string data_path = root_path + "data" PATH_SEPARATOR;
-    boost::filesystem::path bfs_data_path(data_path);
-    if (!boost::filesystem::exists(bfs_data_path) || !boost::filesystem::is_directory(bfs_data_path))
+    std::filesystem::path bfs_data_path(data_path);
+    if (!std::filesystem::exists(bfs_data_path) || !std::filesystem::is_directory(bfs_data_path))
     {
-        boost::filesystem::create_directory(bfs_data_path);
+        std::filesystem::create_directory(bfs_data_path);
     }
 
     ////////////////
@@ -72,10 +72,10 @@ int main(int argc, char *argv[])
         std::string bsp_name = bsp_filename.substr(0, bsp_filename.find_first_of("."));
         std::string bsp_path = data_path;/* + bsp_name + '\\';
 
-        boost::filesystem::path bfs_bsp_path(bsp_path);
-        if (!boost::filesystem::exists(bfs_bsp_path) || !boost::filesystem::is_directory(bfs_bsp_path))
+        std::filesystem::path bfs_bsp_path(bsp_path);
+        if (!std::filesystem::exists(bfs_bsp_path) || !std::filesystem::is_directory(bfs_bsp_path))
         {
-            boost::filesystem::create_directory(bfs_bsp_path);
+            std::filesystem::create_directory(bfs_bsp_path);
         }*/
 
         ////////////////
@@ -83,15 +83,15 @@ int main(int argc, char *argv[])
         if (settings.batch_file)
         {
             printf("Generating batch file...");
-            if (!boost::filesystem::exists(boost::filesystem::path(bsp_path + bsp_filename)))
+            if (!std::filesystem::exists(std::filesystem::path(bsp_path + bsp_filename)))
             {
-                boost::filesystem::copy_file(argv[i], bsp_path + bsp_filename);
+                std::filesystem::copy_file(argv[i], bsp_path + bsp_filename);
             }
             printf("done\n");
 
             printf("Copying BSP file `%s'...", bsp_filename.c_str());
             std::string batch_filename = bsp_path + "decompile.bat";
-            if (!boost::filesystem::exists(boost::filesystem::path(batch_filename)))
+            if (!std::filesystem::exists(std::filesystem::path(batch_filename)))
             {
                 FILE *batch_file = fopen(batch_filename.c_str(), "wb+");
                 if (!batch_file)
@@ -135,10 +135,10 @@ int main(int argc, char *argv[])
 
         if (settings.export_raw_lumps)
         {
-            boost::filesystem::path bfs_bsp_path_raw_lumps(bsp_path + "raw_lumps" PATH_SEPARATOR);
-            if (!boost::filesystem::exists(bfs_bsp_path_raw_lumps) || !boost::filesystem::is_directory(bfs_bsp_path_raw_lumps))
+            std::filesystem::path bfs_bsp_path_raw_lumps(bsp_path + "raw_lumps" PATH_SEPARATOR);
+            if (!std::filesystem::exists(bfs_bsp_path_raw_lumps) || !std::filesystem::is_directory(bfs_bsp_path_raw_lumps))
             {
-                boost::filesystem::create_directory(bfs_bsp_path_raw_lumps);
+                std::filesystem::create_directory(bfs_bsp_path_raw_lumps);
             }
 
             write_raw_lumps(bsp, bsp_path + "raw_lumps" PATH_SEPARATOR);
@@ -151,10 +151,10 @@ int main(int argc, char *argv[])
 
         if (settings.export_lumps)
         {
-            boost::filesystem::path bfs_bsp_path_lumps(bsp_path + "lumps" PATH_SEPARATOR);
-            if (!boost::filesystem::exists(bfs_bsp_path_lumps) || !boost::filesystem::is_directory(bfs_bsp_path_lumps))
+            std::filesystem::path bfs_bsp_path_lumps(bsp_path + "lumps" PATH_SEPARATOR);
+            if (!std::filesystem::exists(bfs_bsp_path_lumps) || !std::filesystem::is_directory(bfs_bsp_path_lumps))
             {
-                boost::filesystem::create_directory(bfs_bsp_path_lumps);
+                std::filesystem::create_directory(bfs_bsp_path_lumps);
             }
 
             write_lumps(bsp, bsp_path + "lumps" PATH_SEPARATOR, settings.export_html);

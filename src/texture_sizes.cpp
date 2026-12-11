@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <zlib.h>
-#include <boost/filesystem.hpp>
+#include <filesystem>
 
 namespace
 {
@@ -86,7 +86,7 @@ namespace
 
 unsigned int TextureSizes::load(const std::string &folder)
 {
-    namespace fs = boost::filesystem;
+    namespace fs = std::filesystem;
     if (folder.empty() || !fs::is_directory(folder))
     {
         return 0;
@@ -96,12 +96,17 @@ unsigned int TextureSizes::load(const std::string &folder)
     // q3map -game uo also reads United Offensive's uo folder after main: it is read too, as a
     // folder inside the game path (paks/uo) or next to it (Call of Duty/main and Call of Duty/uo).
     std::vector<fs::path> folders(1, fs::path(folder));
-    fs::path inside = fs::path(folder) / "uo", beside = fs::absolute(fs::path(folder)).parent_path() / "uo";
+    fs::path base = fs::absolute(fs::path(folder));
+    if (!base.has_filename()) // a trailing slash: "Call of Duty/main/"
+    {
+        base = base.parent_path();
+    }
+    fs::path inside = fs::path(folder) / "uo", beside = base.parent_path() / "uo";
     if (fs::is_directory(inside))
     {
         folders.push_back(inside);
     }
-    else if (lower(fs::absolute(fs::path(folder)).filename().string()) != "uo" && fs::is_directory(beside))
+    else if (lower(base.filename().string()) != "uo" && fs::is_directory(beside))
     {
         folders.push_back(beside);
     }
