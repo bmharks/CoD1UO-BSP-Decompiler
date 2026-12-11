@@ -2341,7 +2341,7 @@ namespace
                     solve(curve, samples, curve.values);
                     if (rejected || !contained(curve, pieces, samples, curve.values))
                     {
-                        if (approximate && approximate_fit(curve, pieces, accepted))
+                        if (approximate && !thin_rod(curve) && approximate_fit(curve, pieces, accepted))
                         {
                             claim(curve, c, components, accepted);
                             approximated++;
@@ -2361,7 +2361,7 @@ namespace
                     soup_curves[curve.soup].push_back(c);
                     fitted++;
                 }
-                else if (!curve.skip && approximate && !pieces.empty() && approximate_fit(curve, pieces, accepted))
+                else if (!curve.skip && approximate && !pieces.empty() && !thin_rod(curve) && approximate_fit(curve, pieces, accepted))
                 {
                     claim(curve, c, components, accepted);
                     approximated++;
@@ -2605,6 +2605,28 @@ namespace
                 }
             }
             return lifted;
+        }
+
+        // A pole or rail at most THIN_ROD across (bounds in two directions): the rounded draw
+        // vertices leave its texture parameters open, and approximate fits of it made q3map fail
+        // to triangulate (V2's poles; La_Breche_v1.1's ladder rails and island_assault_raw's, where
+        // the rungs meet them). Such curves are not fitted approximately: they stay terrain
+        static bool thin_rod(const Curve &curve)
+        {
+            const double THIN_ROD = 2.5;
+            if (curve.control.empty())
+            {
+                return false;
+            }
+            Position mins = curve.control[0], maxs = curve.control[0];
+            for (size_t k = 1; k < curve.control.size(); k++)
+            {
+                const Position &p = curve.control[k];
+                mins = Position(std::min(mins.x, p.x), std::min(mins.y, p.y), std::min(mins.z, p.z));
+                maxs = Position(std::max(maxs.x, p.x), std::max(maxs.y, p.y), std::max(maxs.z, p.z));
+            }
+            int thin = (maxs.x - mins.x <= THIN_ROD) + (maxs.y - mins.y <= THIN_ROD) + (maxs.z - mins.z <= THIN_ROD);
+            return thin >= 2;
         }
 
         void write(FILE *output, BSP_Handle *bsp, const Curve &curve, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin) const
@@ -4837,76 +4859,6 @@ namespace
         return moved.size();
     }
 
-    const double THIN_FAN = 1.0;  // terrain triangles thinner than this get their middle vertex lifted (lift_thin_terrain)
-    const double FAN_LIFT = 0.5;  // about this far off the surface
-    unsigned int terrain_vertices_lifted = 0;
-
-    // The original compile simplified the terrain into fans of thin triangles. q3map merges the
-    // coplanar triangles of a shader into polygons, and with such fans in them it cannot
-    // triangulate those ("code bug: triangulation failed!", "Problem face", or a crash or hang in
-    // the triangulation). The middle vertex of each triangle thinner than THIN_FAN (the one nearly
-    // on its long edge) is moved about FAN_LIFT off the surface, along its vertex normal: the fan
-    // gets planes of its own, which q3map does not merge with the ground around. Each vertex by a
-    // slightly different amount (0.6 to 1.4 times), so the lifted ones are not in one plane again.
-    // test_custom_map.py did this at the polygons q3map reported, and map-wide after 5 of them.
-    // Adds to moved (after snap_to_brush_corners), returns the count.
-    template <typename DrawVertex>
-    unsigned int lift_thin_fans(const DrawVertex *vertices, const std::vector<IndexedTriangle> &triangles, MovedVertices &moved)
-    {
-        std::unordered_map<unsigned int, Vector> normals; // vertex: sum of its triangles' unit normals
-        std::set<unsigned int> middles;
-        for (size_t i = 0; i < triangles.size(); i++)
-        {
-            Position p[3];
-            for (int v = 0; v < 3; v++)
-            {
-                p[v] = vertex_position(placed_vertex(vertices, triangles[i].v[v], moved));
-            }
-            Vector n = cross(p[1] - p[0], p[2] - p[0]);
-            double area = n.length();
-            if (area < 1e-9)
-            {
-                continue;
-            }
-            for (int v = 0; v < 3; v++)
-            {
-                normals[triangles[i].v[v]] = normals[triangles[i].v[v]] + n * (1.0 / area);
-            }
-            int longest = 0;
-            double length = 0.0;
-            for (int e = 0; e < 3; e++)
-            {
-                double l = (p[(e + 1) % 3] - p[(e + 2) % 3]).length(); // the edge opposite vertex e
-                if (l > length)
-                {
-                    length = l;
-                    longest = e;
-                }
-            }
-            if (area / length < THIN_FAN)
-            {
-                middles.insert(triangles[i].v[longest]);
-            }
-        }
-        unsigned int lifted = 0;
-        for (std::set<unsigned int>::const_iterator it = middles.begin(); it != middles.end(); ++it)
-        {
-            Vector n = normals[*it];
-            double length = n.length();
-            if (length < 1e-6 || moved.count(*it))
-            {
-                continue; // a vertex snapped onto a brush corner stays there
-            }
-            Position p = vertex_position(placed_vertex(vertices, *it, moved));
-            // the amount from the position, so a vertex shared by two soups moves the same way
-            unsigned int hash = (unsigned int) ((long long) floor(p.x * 4.0) * 73856093LL ^ (long long) floor(p.y * 4.0) * 19349663LL ^ (long long) floor(p.z * 4.0) * 83492791LL);
-            double amount = FAN_LIFT * (0.6 + 0.8 * (hash % 1000) / 999.0);
-            moved[*it] = p + n * (amount / length);
-            lifted++;
-        }
-        return lifted;
-    }
-
     template <typename DrawVertex>
     void write_triangle_mesh(FILE *output, const DrawVertex *vertices, const IndexedTriangle &triangle, const char *material, const Settings &settings, const Position &origin)
     {
@@ -5742,10 +5694,7 @@ namespace
                 {
                     snapped += snap_to_brush_corners(vertices, triangles, lookup, moved);
                 }
-                if (settings.lift_thin_terrain)
-                {
-                    terrain_vertices_lifted += lift_thin_fans(vertices, triangles, moved);
-                }
+
 
                 // triangles which did not collide in the original are written as separate,
                 // non-colliding patches
@@ -7896,13 +7845,17 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     {
         printf("    %u terrain patches of slivers only dropped (thinner than %g units)\n", sliver_patches_dropped, SLIVER_HEIGHT);
     }
+    // with map_portals = 0 the recompiled map is one cell; large maps hold more surfaces than q3map
+    // allows in one (MAX_WINDINGS_PER_CELL, seen from 97000 drawn triangles of the original on;
+    // many larger maps compile though, so portals are not turned on by themselves)
+    if (settings.map_version == 1 && !settings.map_portals && bsp->size(DRAWINDICES) > 95000)
+    {
+        printf("    a large map (%u drawn triangles): if q3map stops with MAX_WINDINGS_PER_CELL, decompile it\n"
+               "      again with map_portals = 1 (the cells of the original)\n", bsp->size(DRAWINDICES));
+    }
     if (settings.map_version == 1 && bsp->cod_version == 1 && bsp->size(TRIANGLESOUPS))
     {
         printf("    lightmap sample size of the original: about %g units per texel (q3map -samplesize)\n", map_sample_size<DrawVertex1>(bsp));
-    }
-    if (terrain_vertices_lifted)
-    {
-        printf("    %u terrain vertices lifted about %g units (the middle of triangles thinner than %g units)\n", terrain_vertices_lifted, FAN_LIFT, THIN_FAN);
     }
     if (flat_curves_lifted)
     {

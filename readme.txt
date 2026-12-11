@@ -1078,6 +1078,74 @@ draw vertices (terrain, meshes) meeting brushes, not plane points. Needed.
 Cell portals: a backup only (map_portals = 0, portals after
 MAX_WINDINGS_PER_CELL) in all three batch runs.
 
+Repairs moved from the test script into the decompiler (2026-12-10/11)
+----------------------------------------------------------------------
+
+Goal: a .map that compiles as a mapper compiles it (Radiant, stock q3map:
+the block grid, -samplesize 16, once, no repairs). test_custom_map.py
+--stock measures that (test_custom_maps_batch.py --stock for a batch). The
+stock baseline before these changes: about 86 % (the script with all its
+repairs and retries: 1965 of 2003, 98 %). Each fix has its own setting
+(settings.lua), so a map that fails can be tried with one off at a time.
+
+Moved, kept:
+- comment_stray_entities: point entities outside the original's sealed
+  space (cluster -1, no brush there; only originals with vis) are written as
+  comments with a warning. They were added to the BSP after it was
+  compiled; q3map would find the map leaking from them and skip vis. Same
+  counts as the script's check on mark (7), brawl_ctf (2), Bitch (1). The
+  BSP library reads the CoD1 visibility lump (28) for it. The script copies
+  the commented blocks into its compiled BSP, so its test pk3s keep them.
+- terrain_from_collision, dense grids: a collision grid with more than 8
+  times the triangles of the draw surface it covers is written as its draw
+  triangles (the original compile drew flat terrain with a few). Brooklyn:
+  288 grids gave 44573 quads for 2762 drawn triangles (MAX_WINDINGS_PER_
+  CELL); 229 now fall back, it compiles. When the original is over 85 % of
+  q3map's MAX_MAP_DRAW_INDEXES (0x80000), only grids up to 2.5 times
+  (debrecen_d: 98 % full; any added triangle made it too large).
+- drop_sliver_patches: terrain patches whose triangles are all thinner than
+  0.3 units, split along either diagonal, are not written.
+- drop_thin_strips: flat terrain patches whose triangles are all thinner
+  than 1 unit are not written (the script removed these at problem
+  polygons: tankers_field's fascia).
+- lift_flat_curves: a flat curve overlapping a coplanar flat curve is moved
+  0.5 units to its front.
+- face_sample_sizes: the original's lightmap sample size is written on
+  brush faces and patches it lit at 24 units per texel or coarser (the face
+  line's last number; was patches only, relative to the map's size).
+  Alpenrod_2_UO (lit at 32) and River_2_sd now compile with -samplesize 16.
+  DSE_cold_moments, Geuner_Dorf_vs_Dawnville and Remagen were lit at 16 and
+  still run out of lightmap space: those need -samplesize 32. The
+  decompiler prints the original's sample size.
+- separate_touching_faces: a narrow face (at most 16 across) of a brush
+  pressed against a sky face is moved 0.25 into its brush. Only against
+  sky: the sky still seals behind the gap.
+- approximate_curves, thin rods: curves at most 2.5 units across in two
+  directions are not fitted approximately (they stay terrain), like V2's
+  poles before. La_Breche_v1.1's ladder rails (2 units, the rungs meeting
+  them) failed to triangulate; it compiles now.
+- Large maps (over 95000 drawn triangles) with map_portals = 0 get a hint:
+  MAX_WINDINGS_PER_CELL was seen from 97000 on, but maps up to 168000
+  compile without portals, so portals are not switched on by size.
+
+Tried, removed (they need q3map's report of where it fails):
+- Lifting the middle vertex of every terrain triangle thinner than 1 (or
+  0.5) unit by about 0.5, map-wide: on 15 maps the script had to lift, 0
+  compiled stock with it (0 without); 15 that compile stock: no change. It
+  fixed Algiers_Final_v2 and city_assault_f and broke Brooklyn and
+  debrecen_d (lifted vertices are no longer coplanar, q3map cannot simplify
+  them: more draw indexes; Brooklyn failed on a long sloped strip). q3map
+  snaps draw vertices to 0.25 units, so lifts that small partly snap back.
+- Moving a face 0.25 into its brush where its corners miss those of a
+  coplanar face of another brush by 0.01 to 0.5 units: 64 to 906 faces per
+  map, none of the 3 target maps fixed, bastogne broken.
+The script keeps both repairs at the polygons q3map reports.
+
+Still in the script only: the repairs at reported polygons (terrain lifts,
+brush face moves, strip and quad removal), exact plane points (no way to
+tell which form a map needs), and the compile switches (-blocksize 0 first,
+-samplesize 32, vis kept off like the original, map_portals = 1).
+
 
 How cell portals are rebuilt
 ----------------------------

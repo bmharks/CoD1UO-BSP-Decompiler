@@ -280,7 +280,7 @@ def limit_decompiler_memory():
 
 
 DECOMPILER_FIXES = ('snap_terrain', 'weld_terrain', 'caulk_hidden_faces', 'drop_sliver_faces', 'terrain_from_collision', 'approximate_curves',
-                    'drop_sliver_patches', 'drop_thin_strips', 'lift_flat_curves', 'lift_thin_terrain', 'separate_touching_faces', 'face_sample_sizes')
+                    'drop_sliver_patches', 'drop_thin_strips', 'lift_flat_curves', 'separate_touching_faces', 'face_sample_sizes')
 
 
 # bsp failures a decompile with exact plane points may get past (the triangulation bug, its hangs)
@@ -1027,7 +1027,6 @@ DECOMPILER_FIX_COUNTS = (
     (r'(\d+) terrain patches of slivers only dropped', '%s sliver terrain patches dropped'),
     (r'(\d+) flat terrain strips dropped', '%s thin terrain strips dropped'),
     (r'(\d+) flat curves on a coplanar curve moved', '%s flat curves moved'),
-    (r'(\d+) terrain vertices lifted about', '%s thin terrain fan vertices lifted'),
     (r'(\d+) brush faces against the sky moved', '%s brush faces moved off the sky'),
     (r'(\d+) brush faces written with the original.s coarser lightmap', '%s brush faces with coarse sample size'),
 )

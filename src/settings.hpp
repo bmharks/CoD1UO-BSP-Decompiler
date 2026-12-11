@@ -48,7 +48,6 @@ struct Settings
     bool drop_sliver_patches; // CoD1: terrain patches whose triangles are all slivers are not written
     bool drop_thin_strips; // CoD1: flat terrain patches narrower than 1 unit are not written
     bool lift_flat_curves; // CoD1: flat curves on a coplanar surface moved forward
-    bool lift_thin_terrain; // CoD1: the middle vertex of thin terrain triangles moved off the surface
     bool face_sample_sizes; // CoD1: the original's lightmap sample size written on surfaces lit coarser than 16
     bool separate_touching_faces; // CoD1: brush faces touching another brush's face over a sliver moved apart
 
@@ -91,7 +90,6 @@ struct Settings
         drop_sliver_patches(true),
         drop_thin_strips(true),
         lift_flat_curves(true),
-        lift_thin_terrain(true),
         face_sample_sizes(true),
         separate_touching_faces(true)
     {

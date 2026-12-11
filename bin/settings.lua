@@ -49,9 +49,6 @@ drop_thin_strips = 1	-- CoD1: 1 drops flat terrain patches less than 1 unit wide
 lift_flat_curves = 1	-- CoD1: 1 moves flat curves that lie on another coplanar surface 0.5 units to
 						-- their front (q3map merges them with it into slivers)
 
-lift_thin_terrain = 1	-- CoD1: 1 moves the middle vertex of terrain triangles thinner than 0.3 units
-						-- about 0.5 units off the surface, so q3map does not merge the thin fans of the
-						-- original compile with the ground around (its triangulation fails on them)
 
 face_sample_sizes = 1	-- CoD1: 1 writes the lightmap sample size of the original on brush faces and patches
 						-- it lit clearly coarser than 16 units per texel; compiled with -samplesize 16 (the
