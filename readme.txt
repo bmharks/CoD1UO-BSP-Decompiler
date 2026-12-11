@@ -677,6 +677,14 @@ q3map logs (<map>/bsp_16*.log, vis.log). Work on one map, fix the decompiler,
 check that map and a few that pass (mp_harbor, bastogne, In_the_Trenches,
 mp_uo_roomservice, mp_bastogne_b3), then rerun the batch with --retry-failed.
 
+Future work (tabled 2026-12-10): on 38 maps that fail our full batch,
+thegoog's cod1bsp (github.com/thegoog1337/codradiant-fix) recompiled 12 and
+ours 6, with the same q3map steps and without our decompiler-side retries.
+Ours failed more on triangulation (9 vs 2) and on MAX_WINDINGS_PER_CELL /
+MAX_MAP_DRAW_INDEXES (11 vs 4); cod1bsp writes about 23 % fewer brushes.
+Study how it builds brushes (start with mp_kkf, which only it passes) and
+bring the idea, not its GPL code, into our decompiler.
+
 1. vis: "Leaf with too many portals" (60) and "Leaf with too many faces" (8)
    FIXED in the test script (not the decompiler). Cause, on Algiers_Final_v2:
    the map's ground is terrain, which does not seal for the BSP; the walls
