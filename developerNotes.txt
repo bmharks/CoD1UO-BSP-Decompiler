@@ -492,7 +492,11 @@ Limitations
   their lightmaps unlit or wrong. The light compile still completes. Not
   checked whether the original compile warned about the same polygons.
 - Only CoD1 / UO output (map_version 1) was tested. The CoD2+ output (mesh
-  triangles, map_version 2-5) is unchanged in format and untested.
+  triangles, map_version 2-5) is unchanged in format and untested. CoD2 is
+  not supported in release 1.0: the CoD2-specific code (reading CoD2 BSPs,
+  BSP_Handle::cod2; the CoD2 tool texture and spawn tables) was not changed,
+  but code it shares with CoD1 was (lump tables, write_brush, file paths),
+  and CoD2 BSPs were not decompiled again since.
 - Terrain is written as patchTerrainDef3 grids and strips, still 3-4 times
   as many patches as the original; the original source maps use larger grids.
 - Curves (patchDef5) come back only where they collided in the original

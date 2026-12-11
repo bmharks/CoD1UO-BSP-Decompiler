@@ -10,6 +10,7 @@ export_lumps = 0		-- exports interpreted data per lump
 
 map = 1					-- writes MAP file
 map_version = 0			-- MAP file format for either (CoD) 1, 2, 4 or 5; 0 picks the format matching the BSP version
+						-- (only CoD1 / UO is supported: CoD2 BSPs and the formats 2, 4 and 5 are untested)
 map_layers = 1			-- enables layers
 map_brushes = 1 		-- appends brushes
 map_triangles = 1		-- appends all triangles stored as in the draw lumps

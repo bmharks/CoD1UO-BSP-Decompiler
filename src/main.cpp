@@ -6,6 +6,7 @@
 #include <bsp/bsp.hpp>
 
 #include "console.hpp"
+#include "version.hpp"
 #include "settings.hpp"
 #include "statistics.hpp"
 #include "lumps.hpp"
@@ -21,7 +22,7 @@ using namespace BSP;
 
 int main(int argc, char *argv[])
 {
-    initialise_console("BSP Decompiler - by Daevius & CoDEmanX");
+    initialise_console("BSP Decompiler " BSP_DECOMPILER_VERSION " - by Daevius & CoDEmanX");
 
     if (argc < 2)
     {

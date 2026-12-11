@@ -1,7 +1,8 @@
 BSP Decompiler 1.0
 ==================
 
-Turns compiled Call of Duty maps (.bsp) back into Radiant map files (.map).
+Turns compiled Call of Duty 1 and United Offensive maps (.bsp) back into
+Radiant map files (.map).
 
 Written by CoDEmanX and Daevius (2011). This release adds the work needed to
 compile decompiled Call of Duty 1 and United Offensive maps again with the
@@ -43,9 +44,12 @@ with the stock mod tools and the commands in section 3, with no hand work.
 The test scripts (section 6) get 98 % by repairing the map where q3map
 reports a problem.
 
-CoD2 BSPs can be decompiled as well, and the .map can be written in the
-CoD2, CoD4 or World at War format (map_version), but that part has not been
-changed or tested in this release.
+Call of Duty 2 is not supported in this release. The original decompiler
+also read CoD2 BSPs and could write the .map in the CoD2, CoD4 or World at
+War format (map_version 2, 4, 5). That code is still included and has not
+been changed, but the code it shares with CoD1 has, and none of it has been
+tested since. It may work, or not; problems with it will not be fixed for
+this release.
 
 
 2. Quick start (Windows)
@@ -150,14 +154,16 @@ most likely to change:
                        brushes. Use 1 for large maps that stop with
                        MAX_WINDINGS_PER_CELL.
   pause                1: wait for a key at the end (so the window stays open)
-  map_version          0: the .map format matching the BSP; 1, 2, 4, 5 for
-                       CoD1, CoD2, CoD4, World at War
+  map_version          0 (default): the .map format matching the BSP;
+                       1: CoD1 / UO. The values 2, 4 and 5 (CoD2, CoD4,
+                       World at War formats) are not supported (section 1).
 
-The CoD1 settings below the comment "CoD1:" are the fixes for recompiling
-CoD1 / UO maps. They are all on by default, except separate_touching_faces
-(it fixes some maps and breaks more; turn it on if a map fails at a thin
-brush pressed against the sky). If a map fails to compile, turning one of
-them off at a time can help.
+The settings whose comment starts with "CoD1:" are for recompiling CoD1 /
+UO maps. Besides map_portals they are fixes, all on by default except
+separate_touching_faces (it fixes some maps and breaks more; turn it on if
+a map fails at a thin brush pressed against the sky). drop_sliver_faces is
+a fix as well and is on. If a map fails to compile, turning one of them off
+at a time can help.
 
 exact_plane_points = 1 writes the points of sloped brush faces exactly on
 their plane. It is off by default; some maps that fail with "triangulation
@@ -243,4 +249,5 @@ top of the Makefile for the packages needed.
   src\, BSP\               source code
   third_party\lua-5.1.5\   Lua, built into the Windows exe
   developerNotes.txt       how the decompiler works, test results, open issues
+  changelog.txt            what changed in each release
   license.txt              license and credits

@@ -1,0 +1,82 @@
+BSP Decompiler - changes
+========================
+
+
+1.0
+---
+
+The first release since CoDEmanX and Daevius's release of 2011. Its goal:
+Call of Duty 1 and United Offensive maps that, once decompiled, compile
+again with the stock UO mod tools. Before, decompiled maps opened in
+Radiant but q3map could not compile them. Of 2003 custom CoD1 / UO
+multiplayer maps tested, about 88 % now compile with the stock tools and
+no hand work, and 98 % with the test scripts' repairs.
+
+Details of every change are in developerNotes.txt.
+
+Compiling decompiled maps
+
+- Terrain is written as large patches instead of one patch per triangle
+  (which went past q3map's limits). Colliding terrain is rebuilt exactly
+  from the original grids where the BSP keeps them.
+- Curves (patchDef5) are rebuilt where the BSP keeps their control points
+  and the drawn triangles can be fitted.
+- Brush textures are aligned as in the original, read from the game's .pk3
+  files (game_path in settings.lua).
+- Brushes are rebuilt without the duplicate, degenerate and bevel planes
+  that made q3map fail, with plane points that keep coplanar faces
+  together.
+- Content flags and lightmap sample sizes are written as in the original;
+  faces the original never drew are caulk.
+- Geometry the UO q3map fails on is removed or adjusted: sliver triangles
+  and faces, thin terrain strips, T-junction vertices, rounded vertices next
+  to brush corners, overlapping flat curves.
+- Caulk brushes are added where the original map was sealed by geometry
+  that does not seal in the source format.
+- Cell portals can be rebuilt (map_portals = 1), and occluders and
+  func_cullgroup entities are written back.
+- Entities that were added to a BSP outside the sealed map (which would
+  make q3map report a leak) are written as comments, with a warning.
+- Hints about the original: its lightmap sample size, whether it has vis
+  data, whether it needs -samplesize 32 or map_portals = 1.
+- Each fix has its own setting in settings.lua (see readme.txt, section 5).
+- New defaults: map_version = 0 (the format of the BSP; it was CoD5) and
+  caulk_triangles = 0 (terrain was all caulk).
+
+Fixed
+
+- BSPs could not be opened when the file was read-only (for example
+  extracted from a .pk3).
+- The CoD1 draw vertex layout was read wrong.
+- Brush models with an origin were written in the wrong place; their origin
+  brush is written back.
+- Entity data with broken lines (a newline in a value, a missing quote, two
+  pairs on one line, keys of only spaces, lines ending in a bare carriage
+  return) lost entities or stopped q3map.
+- A game_path ending in a slash missed the United Offensive textures.
+
+Builds
+
+- New 64-bit Windows build: bin\BSP Decompiler.exe needs no DLLs (Lua is
+  built in; lua5.1.dll and lua51.dll are no longer needed).
+- Linux build (make).
+- The version is shown at the start and in the window title.
+- Boost is no longer needed to build.
+
+Test scripts (new)
+
+- test_custom_map.py and test_custom_maps_batch.py decompile, compile,
+  repair and pack custom maps for testing in the game. They run on Linux
+  (with wine) and Windows (new in this release, not tested on Windows yet).
+
+Not supported
+
+- Call of Duty 2, and the CoD2, CoD4 and World at War .map formats: the
+  code is still included and unchanged, but not tested in this release
+  (see readme.txt, section 1).
+
+
+2011
+----
+
+First release by CoDEmanX and Daevius (April 9th, 2011).
