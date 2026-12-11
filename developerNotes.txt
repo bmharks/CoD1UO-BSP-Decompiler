@@ -36,6 +36,15 @@ maps and made all terrain invisible caulk.
 Set game_path in bin/settings.lua to the game's main folder (the one with the
 .pk3 files). Without it the brush textures are not aligned (see below).
 
+Building (Makefile): make writes bin/bsp_decompiler (Linux; needs g++ with
+C++17, zlib and Lua 5.1). make windows cross-compiles bin/BSP Decompiler.exe
+with MinGW-w64 (Fedora: mingw64-gcc-c++ mingw64-zlib-static
+mingw64-winpthreads-static), a 64-bit exe linked statically: it needs no DLLs
+(the old lua5.1.dll / lua51.dll are gone). Lua 5.1.5 is built from
+third_party/lua-5.1.5 (the official source, MIT license). Boost is no longer
+used (std::filesystem). The Windows exe of 2026-12-11 was built but not run
+on Windows yet. The old Code::Blocks project files are no longer kept.
+
 
 Why recompiling failed
 ----------------------
@@ -514,10 +523,11 @@ Limitations
   others stay terrain patches, drawn the same but without the curve's LOD.
 - Visual-only brushes (not colliding, e.g. 5257 stair risers in training) are
   not in the brush lump at all; they come back as terrain patches.
-- Custom maps (tested with the local scripts test_custom_map.py and
-  test_custom_maps_batch.py, not in the repository): of 3546 CoD1/UO MP
-  maps, 2127 recompiled and 1419 failed in the first run. See "Recompiling
-  custom maps" below.
+- Custom maps (tested with test_custom_map.py and test_custom_maps_batch.py):
+  of 2003 CoD1/UO MP maps (2138 files, 135 skipped as no CoD1 MP map), 1965
+  recompile with the test script and its repairs (2026-12-10) and 1765 with
+  a mapper's stock compile (--stock, 2026-12-10; see "Repairs moved from the
+  test script into the decompiler"). See "Recompiling custom maps" below.
 - Maps with a dot in the name (map_v1.1.bsp) are written as the name up to
   the first dot (map_v1.map). q3map also reads the part after a dot as an
   extension: compile under a name without dots.
@@ -553,9 +563,11 @@ not by the decompiler.
 
 The decompiler fixes for custom maps (snap_terrain, weld_terrain,
 caulk_hidden_faces, drop_sliver_faces, terrain_from_collision,
-approximate_curves in settings.lua) are on by default. When a map still
-fails, the test script decompiles it again with all of them off and
-compiles that; the result then says "ONLY WITHOUT THE DECOMPILER FIXES".
+approximate_curves, drop_sliver_patches, drop_thin_strips,
+lift_flat_curves, face_sample_sizes in settings.lua; DECOMPILER_FIXES in
+test_custom_map.py) are on by default. When a map still fails, the test
+script decompiles it again with all of them off and compiles that; the
+result then says "ONLY WITHOUT THE DECOMPILER FIXES".
 seal_like_original (caulk brushes where the original was sealed without a
 brush) stays on in that second run: without it those maps leak.
 
@@ -609,10 +621,20 @@ The test script also:
 - accepts a failed vis when the original BSP has no vis data either (lump 28
   empty or one cluster: released leaking or not vised), since the map then
   behaves the same in game;
-- compiles with q3map's 1024 unit block grid since 2026-12-09 (before:
-  -blocksize 0, and again with the grid when vis stopped with "Leaf with too
-  many portals / faces" or the triangulation failed). See "Use -blocksize 0"
-  below;
+- compiles with -blocksize 0 first and again with q3map's 1024 unit block
+  grid after "triangulation failed", MAX_WINDINGS_PER_CELL or a vis leaf
+  with too many portals / faces (--always-grid: the grid only). See "Use
+  -blocksize 0" below and "Turning things on/off";
+- after a bsp failure of the triangulation bug, decompiles again with exact
+  plane points, then with separate_touching_faces on, then without the
+  decompiler fixes, and compiles each (see "Turning things on/off");
+- with --stock compiles as a mapper would instead: the block grid,
+  -samplesize 16, once, no repairs or retries;
+- runs on Windows (py test_custom_map.py, Python 3.8 or later): the tools
+  run directly instead of under wine, with junctions and hard links instead
+  of symlinks (no administrator rights needed); --game reads the installed
+  game's main and uo folders instead of paks/. Written 2026-12-11, not run
+  on Windows yet;
 - gives one q3map bsp attempt 6 minutes (--bsp-timeout). Real bsp steps
   take seconds (median 8 s, longest seen 311 s); a longer one is q3map hung
   in the triangulation bug, which is stopped, repaired and compiled again.
@@ -624,54 +646,19 @@ The test script also:
 - extracts archives that store a folder as a file ("maps" next to
   "maps/mp/x.bsp").
 
-On a sample of 60 failed maps (40 "triangulation failed", 20 crashes), 34
-now recompile: 7 of them without vis, like their originals, and all 34 with
-lifted vertices.
+To do (custom map failures)
+---------------------------
 
-Still failing, not addressed (counts from the first full run):
-- Some triangulation failures still fail after the repairs (26 of the 60
-  sampled). Most still give a problem polygon on terrain; the vertices
-  there were already lifted, or no terrain vertex is within 8 units.
-- "code bug: triangulation failed!" (131 in the first run, part of the
-  triangulation total) comes from a later phase ("triangulating all
-  windings"). Its points are often not on terrain (brush faces), so
-  lifting does not reach them.
-- Timeouts (124 at 10 minutes): 77 hung while loading, which is the
-  triangulation hang. A timeout now triggers one whole-map lift. Of 3 tested
-  by hand, 1 then compiled in 12 s, 1 crashed instead (the next passes
-  handle that) and 1 (mp_eagles_nest) still ran past 20 minutes.
-- "Leaf with too many portals" (188) and "Leaf with too many faces" (22) in
-  vis, when the original had vis (about 70). Not investigated.
-- "Degenerate triangle given to DeriveTextureVectors" (46). Fixed for the
-  near-zero-wide brush faces (drop_sliver_faces); the 3 maps tested get past
-  it. The "ref pos" q3map prints is not on any geometry, so other causes
-  would give no location to repair.
-- MAX_WINDINGS_PER_CELL (23): with cell portals off the map is one cell.
-  It probably needs map_portals = 1 (see "Fixing the remaining portal
-  failures").
-- MAX_MAP_PATCHCOLLIDES (13) and MAX_MAP_DRAW_INDEXES (7): limits of the
-  decompiled terrain, which had more, smaller patches than the original.
-  The terrain from the patch collision lump fixes BeerRun and
-  ASG_Last_man_standing. BHC-UOTraining still fails: its 595 curves are
-  not fitted and come back as about 9600 terrain patches. Each curve's draw
-  triangles are split into many small pieces, and only vertices on the
-  curve's edges lie within 0.05 units of it, so the pieces cannot be joined
-  (CurveSet in src/map.cpp). Not solved yet.
-- "Lightmap allocation failed" (9): fails at sample size 32 too.
-- Singletons: shader types world/sg, world/nonsolid and world/bswat missing
-  from the UO tools; an entity key with a newline (River_2_sd, now fixed); ParseEntity
-  EOF (tenchu); a page fault in q3map and one in vis.
-- The Windows Code::Blocks project was not rebuilt. src/settings.cpp now
-  includes <lua/lua.h>, or <lua.h> when that is missing; check the Lua include
-  path. A Makefile for Linux builds to bin/bsp_decompiler.
-
-
-To do (custom map failures, batch run of 2026-12-08)
----------------------------------------------------
-
-State: of the 2138 files in maps/, 1752 recompile, 251 fail, 135 are skipped.
-The failures are in custom_test/batch/failed.log (file, map, stage, reason,
-folder); each folder under custom_test/batch/failed/ has the original pk3
+State: of the 2138 files in maps/, 135 are skipped (no CoD1 MP map). Of the
+2003 maps, the test script with its repairs recompiles 1965 (38 fail; run of
+2026-12-10, b41dbbe). A mapper's stock compile (--stock) recompiles 1765
+(238 fail; run of 2026-12-10 23:49, before the regression fixes of
+2026-12-11, which should bring it to about 1772: see "Repairs moved from the
+test script into the decompiler"). Items 1-7 below are older and partly
+done; the newer state is in "Open decompiler bugs" and in the sections after
+the list.
+The failures are in <results>/failed.log (custom_test/batch/ by default;
+file, map, stage, reason, folder); each folder under custom_test/batch/failed/ has the original pk3
 contents (original/), the decompiled .map (<map>/decompile/data/) and the
 q3map logs (<map>/bsp_16*.log, vis.log). Work on one map, fix the decompiler,
 check that map and a few that pass (mp_harbor, bastogne, In_the_Trenches,
@@ -688,10 +675,11 @@ bring the idea, not its GPL code, into our decompiler.
 Future work (later, not for 1.0): a repair tool for mappers. The repairs
 that need q3map's report of where it fails (terrain lifts, brush face moves,
 strip and quad removal; see "Repairs moved from the test script into the
-decompiler") only run in test_custom_map.py, on Linux with wine and its
-folder layout. A small standalone tool (Windows native) could run the
-mapper's own q3map on a decompiled .map, read its log and patch the .map
-the same way, until it compiles.
+decompiler") only run in test_custom_map.py, which decompiles a .pk3 itself
+and packs a test .pk3 (it runs on Windows too since 2026-12-11). A tool
+that runs the mapper's own q3map on a decompiled .map they edited, reads
+its log and patches the .map the same way until it compiles, would bring
+those repairs to mappers.
 
 Open decompiler bugs (2026-12-11; with the stock compile, no script repairs):
 - island_assault_raw: approximate curves of a rail about 8 units across
@@ -711,10 +699,17 @@ Open decompiler bugs (2026-12-11; with the stock compile, no script repairs):
   16; for the rest find what else gets lightmaps (surfaces the original did
   not light, larger faces than the original's, patches) before advising
   -samplesize 32.
+- Left from the regression fixes of 2026-12-11 (stock compile): 5 maps that
+  compiled only while every dense terrain grid fell back (mp_Mountains,
+  ^1=^2SNOWY^1=, mp_vierville_ba, scc_treatment/_ru); the 10 that
+  drop_thin_strips breaks (chaotic, see that setting); mp_uo_redoktober (no
+  single fix); Stalag_OMC_Final, Stellungskrieg, mp_wilsum, mp_zonnendorf,
+  rammstein_v4 (lost in the stock batch, no clear cause in a quick check).
 - NN_LFMjump (plane recovery of angled window faces), fortyville_ru (long
-  terrain fans), mp_maaloy_final (a floor polygon running back over itself),
-  germandock (hang or slow), the La_Breche poles' original handling, and
-  removing shared_plane_points: see item 6 and 7 below.
+  terrain fans), germandock (hang or slow), the La_Breche poles' original
+  handling, and removing shared_plane_points: see item 6 and 7 below.
+  mp_maaloy_final compiles through the test script's retry with
+  separate_touching_faces on (2026-12-11).
 
 1. vis: "Leaf with too many portals" (60) and "Leaf with too many faces" (8)
    FIXED in the test script (not the decompiler). Cause, on Algiers_Final_v2:
@@ -775,17 +770,20 @@ Open decompiler bugs (2026-12-11; with the stock compile, no script repairs):
    c. Entities in the original's solid or outside space: the mapper added
       them to the BSP after compiling (Levante's satchel charge is 900 units
       outside the world; brawl_ctf has two spawns in the void under the
-      map). The test script now moves such point entities out of the .map
-      before q3map (strip_stray_entities, <map>.strays next to it, only when
-      the original has vis) and writes them into the compiled bsp's entity
-      lump afterwards (insert_entities). Fixed Levante, Levante_2,
-      mp_Biggerbrecourt, brawl_ctf. mp_javhouse1.0 compiles after a and b.
+      map). Such point entities are kept out of q3map's way (only when the
+      original has vis): since 2026-12-11 the decompiler writes them as
+      comments with a warning (comment_stray_entities); the test script
+      reads those (collect_stray_entities, <map>.strays) and writes them
+      into the compiled bsp's entity lump afterwards (insert_entities).
+      Before, the script found and moved them itself
+      (strip_stray_entities). Fixed Levante, Levante_2, mp_Biggerbrecourt,
+      brawl_ctf. mp_javhouse1.0 compiles after a and b.
    Regression maps (bastogne, In_the_Trenches, mp_uo_roomservice,
    mp_bastogne_b3) still compile; stock mp_harbor with its sealing brushes
    compiles and vises.
-   If the original has no vis (lump 28 empty or 1 cluster), the script should
-   also accept these as "no vis, like the original": check whether it does
-   when the failure is LoadPortals rather than a vis error.
+   If the original has no vis (lump 28 empty or 1 cluster), the script
+   accepts any vis failure, LoadPortals included, as "no vis, like the
+   original" (compile_map).
    d. FIXED (2026-12-09), the two new leaks of the batch run of 2026-12-09:
       - Storage_Facility: the sealing brushes of the two triangles of one
         quad, each grown 1 unit past their common diagonal, overlap in a thin
@@ -981,7 +979,8 @@ Open decompiler bugs (2026-12-11; with the stock compile, no script repairs):
        long fans from one vertex (5263.25 -4760 217) to points 300+ units
        away. The clean terrain grids (6a) may fix it.
      - mp_maaloy_final: no single fix; q3map merges a large floor face at
-       z = -1216 into a polygon that runs back over itself. Not looked at.
+       z = -1216 into a polygon that runs back over itself. 2026-12-11:
+       compiles with separate_touching_faces on (the script's retry).
      - debrecen_d: MAX_MAP_DRAW_INDEXES (see above). 2026-12-11: compiles
        with the fixes on (dense grids are written as draw triangles).
    - NN_LFMjump: fails either way (with the fixes, q3map times out after the
@@ -1038,9 +1037,14 @@ Batch runs:
   2026-12-09 18:16     b85729b      -blocksize 0, grid retry  1965    37
   2026-12-10 05:35     5fb63d7      grid always               1943    60
   2026-12-10 14:23     b41dbbe      -blocksize 0, grid retry  1965    38
-  (the last in custom_test/batch_b41dbbe_noblock, with --grid-retry and
-  --decompiler; between b85729b and 5fb63d7: the curve rebuild, the fold
-  check, exact plane points, grid always on)
+  stock (--stock: the block grid, once, no repairs or retries):
+  2026-12-10 22:20     before port  grid                      1736   267
+  2026-12-10 23:49     b46a150      grid                      1765   238
+  (b41dbbe in custom_test/batch_b41dbbe_noblock, with --decompiler; between
+  b85729b and 5fb63d7: the curve rebuild, the fold check, exact plane
+  points, grid always on. The stock runs: custom_test/batch_stock and
+  batch_stock_new; the second has the repairs moved into the decompiler,
+  before the regression fixes of 2026-12-11)
 
 q3map's 1024 unit block grid (af94d19, 2026-12-09: on always):
 - Cost most of the drop to 1943. Against that run, the 14:23 run (blocksize
@@ -1118,8 +1122,12 @@ Repairs moved from the test script into the decompiler (2026-12-10/11)
 Goal: a .map that compiles as a mapper compiles it (Radiant, stock q3map:
 the block grid, -samplesize 16, once, no repairs). test_custom_map.py
 --stock measures that (test_custom_maps_batch.py --stock for a batch). The
-stock baseline before these changes: about 86 % (the script with all its
-repairs and retries: 1965 of 2003, 98 %). Each fix has its own setting
+stock baseline before these changes: 1736 of 2003, 87 % (the script with all
+its repairs and retries: 1965, 98 %). With them (b46a150): 1765, 88 %; 60
+maps gained, 31 lost, all on the triangulation. The losses came from three
+fixes (dense grids 9, drop_thin_strips 10, separate_touching_faces 6), and
+were fixed or traded on 2026-12-11 as noted at each; a new stock batch run
+has not been made since. Each fix has its own setting
 (settings.lua), so a map that fails can be tried with one off at a time.
 
 Moved, kept:
@@ -1211,9 +1219,10 @@ Tried, removed (they need q3map's report of where it fails):
 The script keeps both repairs at the polygons q3map reports.
 
 Still in the script only: the repairs at reported polygons (terrain lifts,
-brush face moves, strip and quad removal), exact plane points (no way to
-tell which form a map needs), and the compile switches (-blocksize 0 first,
--samplesize 32, vis kept off like the original, map_portals = 1).
+brush face moves, strip and quad removal), the retries with exact plane
+points and with separate_touching_faces (no way to tell beforehand which
+maps need them), and the compile switches (-blocksize 0 first, -samplesize
+32, vis kept off like the original, map_portals = 1).
 
 
 How cell portals are rebuilt
@@ -1419,7 +1428,10 @@ Other things worth knowing
   does not tell which to use. Without the grid one leaf can border too many
   others, and vis stops with "Leaf with too many portals / faces": the test
   script then compiled again with the grid.
-  CHANGED 2026-12-09: the test script now always compiles with the grid.
+  CHANGED 2026-12-09: the test script always compiled with the grid; since
+  2026-12-10 it compiles with -blocksize 0 first and the grid as a retry
+  again (see "Turning things on/off"). --stock uses the grid, as a mapper's
+  compile does.
   On 36 maps (20 random passing ones, 16 failing on cells or vis), bsp and
   vis -fast without the script's repairs: 12 compiled with -blocksize 0 and
   no portals, 13 with portals on, 14 with portals and the grid (LS_Darkness,
