@@ -32,7 +32,7 @@ LUA_SRCS     = $(filter-out $(LUA_DIR)/lua.c $(LUA_DIR)/luac.c $(LUA_DIR)/print.
 WIN_OBJS     = $(patsubst %.cpp,build/win/%.o,$(SRCS))
 WIN_LUA_OBJS = $(patsubst %.c,build/win/%.o,$(LUA_SRCS))
 WIN_CXXFLAGS = -O2 -DRELEASE -IBSP/include -I$(LUA_DIR)
-WIN_LDFLAGS  = -static -static-libgcc -static-libstdc++
+WIN_LDFLAGS  = -static -static-libgcc -static-libstdc++ -s
 
 windows: $(WIN_EXE)
 	cp $(WIN_EXE) "bin/BSP Decompiler.exe"
