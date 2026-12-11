@@ -30,6 +30,10 @@ namespace
                                           // face; on a face this thin it is a line for q3map (dminus1_b4: 0.16 failed)...
     const double SLIVER_FACE_GROWTH = 0.5; // ...if the brush grows by at most this without them
     const double DEGENERATE_GRID_TRIANGLE = 0.1; // a collision grid with a triangle thinner than this is not written (terrain_from_collision)
+    const double DENSE_GRID = 8.0; // a collision grid with this many times the triangles of the draw surface it covers is not written
+    const double DENSE_GRID_FULL = 2.5; // ...this many, when the original is close to q3map's draw index limit (FULL_DRAW_INDEXES)
+    const unsigned int MAX_MAP_DRAW_INDEXES = 0x80000; // q3map (UO)
+    const double FULL_DRAW_INDEXES = 0.85; // of MAX_MAP_DRAW_INDEXES
     const unsigned int MAX_PATCH_SIZE = 16;    // max. rows / columns of a decompiled terrain patch (the original maps use up to 15)
     const unsigned int MIN_GRID_QUADS = 4;     // smaller quad grids are written as strips (fewer patches overall)
     const unsigned int CONTENTS_NONCOLLIDING = 4; // patch contents flag: drawn, but no collision surface
@@ -2535,6 +2539,74 @@ namespace
         }
 
         // patchDef5: the map stores the transposed grid (rows of the stored columns)
+        // Flat curves overlapping a coplanar flat curve (tankers_field's gable boards): q3map merges
+        // them and gets slivers it cannot triangulate. The later one of each pair is moved LIFT units
+        // to its front (the side its triangles face, as test_custom_map.py did at the problem
+        // polygons it reported). Returns how many were moved.
+        unsigned int lift_overlapping_flat()
+        {
+            const double FLAT = 0.1, LIFT = 0.5, OVERLAP = 0.5;
+            struct Flat { size_t curve; Normal normal; double distance; Position mins, maxs; };
+            std::vector<Flat> flats;
+            for (size_t i = 0; i < curves.size(); i++)
+            {
+                const Curve &curve = curves[i];
+                if (curve.soup < 0 || curve.skip || curve.width < 2 || curve.height < 2 || curve.control.size() != curve.width * curve.height)
+                {
+                    continue;
+                }
+                // the written rows run along width: across the rows x along a row
+                const Position &a = curve.control[0];
+                Vector n = cross(curve.control[curve.width - 1] - a, curve.control[(curve.height - 1) * curve.width] - a);
+                if (n.length() < 1e-6)
+                {
+                    continue;
+                }
+                Flat flat;
+                flat.curve = i;
+                flat.normal = Normal(n.x / n.length(), n.y / n.length(), n.z / n.length());
+                flat.distance = dot(flat.normal, a);
+                flat.mins = flat.maxs = a;
+                bool flat_curve = true;
+                for (size_t k = 0; k < curve.control.size() && flat_curve; k++)
+                {
+                    const Position &p = curve.control[k];
+                    flat_curve = fabs(dot(flat.normal, p) - flat.distance) <= FLAT;
+                    flat.mins = Position(std::min(flat.mins.x, p.x), std::min(flat.mins.y, p.y), std::min(flat.mins.z, p.z));
+                    flat.maxs = Position(std::max(flat.maxs.x, p.x), std::max(flat.maxs.y, p.y), std::max(flat.maxs.z, p.z));
+                }
+                if (flat_curve)
+                {
+                    flats.push_back(flat);
+                }
+            }
+            unsigned int lifted = 0;
+            std::vector<bool> moved(curves.size(), false);
+            for (size_t i = 0; i < flats.size(); i++)
+            {
+                for (size_t j = 0; j < i; j++)
+                {
+                    const Flat &f = flats[i], &g = flats[j];
+                    if (moved[g.curve] || fabs(fabs(dot(f.normal, g.normal)) - 1.0) > 1e-3 ||
+                        fabs(f.distance - (dot(f.normal, g.normal) > 0.0 ? g.distance : -g.distance)) > FLAT ||
+                        f.maxs.x + OVERLAP < g.mins.x || g.maxs.x + OVERLAP < f.mins.x || f.maxs.y + OVERLAP < g.mins.y ||
+                        g.maxs.y + OVERLAP < f.mins.y || f.maxs.z + OVERLAP < g.mins.z || g.maxs.z + OVERLAP < f.mins.z)
+                    {
+                        continue;
+                    }
+                    Curve &curve = curves[f.curve];
+                    for (size_t k = 0; k < curve.control.size(); k++)
+                    {
+                        curve.control[k] = curve.control[k] + f.normal * LIFT;
+                    }
+                    moved[f.curve] = true;
+                    lifted++;
+                    break;
+                }
+            }
+            return lifted;
+        }
+
         void write(FILE *output, BSP_Handle *bsp, const Curve &curve, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin) const
         {
             std::string name = map_texture_name(material_name(bsp, curve.material_id), settings, settings.caulk_triangles);
@@ -3179,6 +3251,7 @@ namespace
             Position p[3];
             Normal normal;
             unsigned int material_id;
+            unsigned int soup;
         };
 
         std::vector<Entry> entries;
@@ -3224,6 +3297,7 @@ namespace
                     }
                     entry.normal = normal / normal.length();
                     entry.material_id = soup.material_id;
+                    entry.soup = s;
 
                     unsigned int id = entries.size();
                     entries.push_back(entry);
@@ -3246,9 +3320,15 @@ namespace
         // true if a draw triangle of the material lies on the face (overlapping it)
         bool drawn(const Winding &winding, const BrushPlane &plane, BSP_Handle *bsp) const
         {
+            return soup(winding, plane, bsp) >= 0;
+        }
+
+        // the soup of a draw triangle of the material on the face (overlapping it), or -1
+        int soup(const Winding &winding, const BrushPlane &plane, BSP_Handle *bsp) const
+        {
             if (winding.size() < 3)
             {
-                return false;
+                return -1;
             }
             Position mins = winding[0], maxs = winding[0], center(0, 0, 0);
             for (size_t i = 0; i < winding.size(); i++)
@@ -3266,7 +3346,7 @@ namespace
             }
             if (winding_normal.length() <= 0.0)
             {
-                return false;
+                return -1;
             }
             winding_normal /= winding_normal.length();
             for (long long cx = FaceTextureLookup::cell(mins.x); cx <= FaceTextureLookup::cell(maxs.x); cx++)
@@ -3301,11 +3381,11 @@ namespace
                             Position triangle_center = (entry.p[0] + entry.p[1] + entry.p[2]) / 3.0;
                             if (FaceTextureLookup::inside(triangle_center, &winding[0], winding.size(), winding_normal) || FaceTextureLookup::inside(center, entry.p, 3, entry.normal))
                             {
-                                return true;
+                                return (int) entry.soup;
                             }
                         }
                     }
-            return false;
+            return -1;
         }
     };
 
@@ -4477,6 +4557,16 @@ namespace
         return (unsigned int) (size / 8.0 + 0.5) * 8;
     }
 
+    // The sample size to write for a surface the original lit with size units per lightmap texel:
+    // only where that is clearly coarser than q3map's default (-samplesize 16). Large maps compiled
+    // coarser run out of lightmap space with the default otherwise ("Lightmap allocation failed",
+    // MAX_MAP_LIGHTING); the faces then get the lightmaps they had in the original
+    unsigned int coarse_sample_size(double size)
+    {
+        const double DEFAULT_SAMPLE_SIZE = 16.0;
+        return size >= 1.5 * DEFAULT_SAMPLE_SIZE ? (unsigned int) (size / 8.0 + 0.5) * 8 : 0;
+    }
+
     typedef std::unordered_map<unsigned int, Position> MovedVertices; // draw vertex: its new position
 
     // the draw vertex to write: moved where the table says
@@ -4494,11 +4584,119 @@ namespace
         return vertex;
     }
 
+    unsigned int sliver_patches_dropped = 0; // terrain patches of slivers only, not written (sliver_patch)
+
+    double triangle_height(const Position &a, const Position &b, const Position &c)
+    {
+        double longest = std::max((b - a).length(), std::max((c - b).length(), (a - c).length()));
+        return longest > 0.0 ? cross(b - a, c - a).length() / longest : 0.0;
+    }
+
+    // A terrain patch whose triangles are all thinner than SLIVER_HEIGHT, split along either
+    // diagonal: an invisible strip that q3map merges with the surfaces around and then cannot
+    // triangulate (test_custom_map.py removed these at the problem polygons it reported).
+    const double THIN_STRIP = 1.0;  // a flat terrain patch with all its triangles thinner than this is not written
+    const double STRIP_PLANE = 0.1; // ...if all its vertices are this close to one plane
+    unsigned int thin_strips_dropped = 0;
+
+    // A flat terrain patch whose triangles are all thinner than THIN_STRIP (the 0.75 unit fascia
+    // along a roof's eave, tankers_field): q3map merges it into one long polygon, adds points to
+    // it ("added N points for thin polygons") and cannot triangulate it; lifting its vertices
+    // does not help. A strip that thin is hardly visible (test_custom_map.py removed these at the
+    // problem polygons it reported).
+    template <typename DrawVertex>
+    bool thin_strip(const DrawVertex *vertices, const std::vector<std::vector<unsigned int> > &rows, const MovedVertices &moved)
+    {
+        std::vector<Position> points;
+        for (size_t i = 0; i < rows.size(); i++)
+        {
+            for (size_t j = 0; j < rows[i].size(); j++)
+            {
+                points.push_back(vertex_position(placed_vertex(vertices, rows[i][j], moved)));
+            }
+        }
+        Vector normal(0.0, 0.0, 0.0);
+        for (size_t i = 0; i + 1 < rows.size(); i++)
+        {
+            for (size_t j = 0; j + 1 < rows[i].size() && j + 1 < rows[i + 1].size(); j++)
+            {
+                Position a = vertex_position(placed_vertex(vertices, rows[i][j], moved));
+                Position b = vertex_position(placed_vertex(vertices, rows[i][j + 1], moved));
+                Position c = vertex_position(placed_vertex(vertices, rows[i + 1][j], moved));
+                Position d = vertex_position(placed_vertex(vertices, rows[i + 1][j + 1], moved));
+                if (triangle_height(a, b, c) >= THIN_STRIP || triangle_height(c, b, d) >= THIN_STRIP ||
+                    triangle_height(a, b, d) >= THIN_STRIP || triangle_height(a, d, c) >= THIN_STRIP)
+                {
+                    return false;
+                }
+                Vector n = cross(b - a, c - a) + cross(d - c, b - c);
+                normal = normal + (dot(normal, n) < 0.0 ? n * -1.0 : n);
+            }
+        }
+        double length = normal.length();
+        if (length < 1e-6 || points.empty())
+        {
+            return false;
+        }
+        normal = normal * (1.0 / length);
+        for (size_t k = 1; k < points.size(); k++)
+        {
+            if (fabs(dot(normal, points[k] - points[0])) > STRIP_PLANE)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    template <typename DrawVertex>
+    bool sliver_patch(const DrawVertex *vertices, const std::vector<std::vector<unsigned int> > &rows, const MovedVertices &moved)
+    {
+        for (size_t i = 0; i + 1 < rows.size(); i++)
+        {
+            for (size_t j = 0; j + 1 < rows[i].size() && j + 1 < rows[i + 1].size(); j++)
+            {
+                Position a = vertex_position(placed_vertex(vertices, rows[i][j], moved));
+                Position b = vertex_position(placed_vertex(vertices, rows[i][j + 1], moved));
+                Position c = vertex_position(placed_vertex(vertices, rows[i + 1][j], moved));
+                Position d = vertex_position(placed_vertex(vertices, rows[i + 1][j + 1], moved));
+                if (triangle_height(a, b, c) >= SLIVER_HEIGHT || triangle_height(c, b, d) >= SLIVER_HEIGHT ||
+                    triangle_height(a, b, d) >= SLIVER_HEIGHT || triangle_height(a, d, c) >= SLIVER_HEIGHT)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     template <typename DrawVertex>
     void write_strip_patch(FILE *output, const DrawVertex *vertices, const QuadStrip &strip, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin, const MovedVertices &moved)
     {
         std::string name = map_texture_name(material, settings, settings.caulk_triangles);
         unsigned int columns = strip.top.size();
+        if (settings.drop_sliver_patches)
+        {
+            std::vector<std::vector<unsigned int> > rows;
+            rows.push_back(strip.top);
+            rows.push_back(strip.bottom);
+            if (sliver_patch(vertices, rows, moved))
+            {
+                sliver_patches_dropped++;
+                return;
+            }
+        }
+        if (settings.drop_thin_strips)
+        {
+            std::vector<std::vector<unsigned int> > rows;
+            rows.push_back(strip.top);
+            rows.push_back(strip.bottom);
+            if (thin_strip(vertices, rows, moved))
+            {
+                thin_strips_dropped++;
+                return;
+            }
+        }
 
         fprintf(output, " {\n  patchTerrainDef3\n  {\n   %s\n   ( 2 %u %u 0 0 %u 8 )\n(\n", name.c_str(), columns, contents, lightmap_sample_size);
 
@@ -4519,6 +4717,16 @@ namespace
     void write_grid_patch(FILE *output, const DrawVertex *vertices, const QuadGrid &grid, const char *material, unsigned int contents, unsigned int lightmap_sample_size, const Settings &settings, const Position &origin, const MovedVertices &moved)
     {
         std::string name = map_texture_name(material, settings, settings.caulk_triangles);
+        if (settings.drop_sliver_patches && sliver_patch(vertices, grid.rows, moved))
+        {
+            sliver_patches_dropped++;
+            return;
+        }
+        if (settings.drop_thin_strips && thin_strip(vertices, grid.rows, moved))
+        {
+            thin_strips_dropped++;
+            return;
+        }
 
         fprintf(output, " {\n  patchTerrainDef3\n  {\n   %s\n   ( %u %u %u 0 0 %u 8 )\n(\n", name.c_str(), grid.height(), grid.width(), contents, lightmap_sample_size);
         for (unsigned int i = 0; i < grid.height(); i++)
@@ -4629,6 +4837,76 @@ namespace
         return moved.size();
     }
 
+    const double THIN_FAN = 1.0;  // terrain triangles thinner than this get their middle vertex lifted (lift_thin_terrain)
+    const double FAN_LIFT = 0.5;  // about this far off the surface
+    unsigned int terrain_vertices_lifted = 0;
+
+    // The original compile simplified the terrain into fans of thin triangles. q3map merges the
+    // coplanar triangles of a shader into polygons, and with such fans in them it cannot
+    // triangulate those ("code bug: triangulation failed!", "Problem face", or a crash or hang in
+    // the triangulation). The middle vertex of each triangle thinner than THIN_FAN (the one nearly
+    // on its long edge) is moved about FAN_LIFT off the surface, along its vertex normal: the fan
+    // gets planes of its own, which q3map does not merge with the ground around. Each vertex by a
+    // slightly different amount (0.6 to 1.4 times), so the lifted ones are not in one plane again.
+    // test_custom_map.py did this at the polygons q3map reported, and map-wide after 5 of them.
+    // Adds to moved (after snap_to_brush_corners), returns the count.
+    template <typename DrawVertex>
+    unsigned int lift_thin_fans(const DrawVertex *vertices, const std::vector<IndexedTriangle> &triangles, MovedVertices &moved)
+    {
+        std::unordered_map<unsigned int, Vector> normals; // vertex: sum of its triangles' unit normals
+        std::set<unsigned int> middles;
+        for (size_t i = 0; i < triangles.size(); i++)
+        {
+            Position p[3];
+            for (int v = 0; v < 3; v++)
+            {
+                p[v] = vertex_position(placed_vertex(vertices, triangles[i].v[v], moved));
+            }
+            Vector n = cross(p[1] - p[0], p[2] - p[0]);
+            double area = n.length();
+            if (area < 1e-9)
+            {
+                continue;
+            }
+            for (int v = 0; v < 3; v++)
+            {
+                normals[triangles[i].v[v]] = normals[triangles[i].v[v]] + n * (1.0 / area);
+            }
+            int longest = 0;
+            double length = 0.0;
+            for (int e = 0; e < 3; e++)
+            {
+                double l = (p[(e + 1) % 3] - p[(e + 2) % 3]).length(); // the edge opposite vertex e
+                if (l > length)
+                {
+                    length = l;
+                    longest = e;
+                }
+            }
+            if (area / length < THIN_FAN)
+            {
+                middles.insert(triangles[i].v[longest]);
+            }
+        }
+        unsigned int lifted = 0;
+        for (std::set<unsigned int>::const_iterator it = middles.begin(); it != middles.end(); ++it)
+        {
+            Vector n = normals[*it];
+            double length = n.length();
+            if (length < 1e-6 || moved.count(*it))
+            {
+                continue; // a vertex snapped onto a brush corner stays there
+            }
+            Position p = vertex_position(placed_vertex(vertices, *it, moved));
+            // the amount from the position, so a vertex shared by two soups moves the same way
+            unsigned int hash = (unsigned int) ((long long) floor(p.x * 4.0) * 73856093LL ^ (long long) floor(p.y * 4.0) * 19349663LL ^ (long long) floor(p.z * 4.0) * 83492791LL);
+            double amount = FAN_LIFT * (0.6 + 0.8 * (hash % 1000) / 999.0);
+            moved[*it] = p + n * (amount / length);
+            lifted++;
+        }
+        return lifted;
+    }
+
     template <typename DrawVertex>
     void write_triangle_mesh(FILE *output, const DrawVertex *vertices, const IndexedTriangle &triangle, const char *material, const Settings &settings, const Position &origin)
     {
@@ -4683,10 +4961,11 @@ namespace
         std::vector<Grid> grids;
         std::unordered_map<unsigned int, std::vector<unsigned int> > soup_grids; // soup: the grids written with it
         CollisionLookup surface; // the triangles of the grids, to find the draw triangles they cover
-        unsigned int rejected;   // collision patches which are not whole grids, or not drawn
+        unsigned int rejected;   // collision patches which are not whole grids, or not drawn (or dense)
+        unsigned int dense;      // of them: grids far finer than the draw surface (DENSE_GRID)
 
         TerrainGridSet() :
-            rejected(0)
+            rejected(0), dense(0), density(DENSE_GRID)
         {
         }
 
@@ -4698,6 +4977,13 @@ namespace
                 return;
             }
             index_draw_triangles(bsp);
+
+            // debrecen_d's original has 98 % of the draw indexes q3map allows: any terrain triangle
+            // added makes the recompiled map too large. Then only grids that add next to none
+            if (3.0 * bsp->size(DRAWINDICES) > FULL_DRAW_INDEXES * MAX_MAP_DRAW_INDEXES) // the lump holds triangles
+            {
+                density = DENSE_GRID_FULL;
+            }
 
             const PatchCollision *patches = bsp->array<PatchCollision>(PATCHCOLLISIONS);
             const PatchCollisionVertex *vertices = bsp->array<PatchCollisionVertex>(PATCHCOLLISIONVERTICES);
@@ -4780,6 +5066,7 @@ namespace
         std::unordered_map<long long, std::vector<unsigned int> > cells;
         std::vector<unsigned int> large; // draw triangles spanning more than MAX_CELLS cells
         const DrawVertex1 *draw_vertices;
+        double density; // DENSE_GRID or DENSE_GRID_FULL
 
         static long long cell(double value)
         {
@@ -5064,6 +5351,24 @@ namespace
             {
                 return false;
             }
+
+            // the original compile drew flat or gently curved terrain with far fewer triangles than
+            // its collision grid has (two for a whole flat grid). The grid written instead puts all
+            // of them back into the map: Brooklyn got 32 times the triangles of its drawn terrain
+            // (q3map: MAX_WINDINGS_PER_CELL), debrecen_d MAX_MAP_DRAW_INDEXES. The draw triangles are
+            // written for such a grid; an undecimated grid has about 2 triangles per drawn one here
+            // (one draw triangle is found per vertex)
+            std::set<int> drawn;
+            for (unsigned int i = 0; i < height; i++)
+            {
+                drawn.insert(source[i].begin(), source[i].end());
+            }
+            drawn.erase(-1);
+            if (2.0 * (height - 1) * (width - 1) > density * drawn.size())
+            {
+                dense++;
+                return false;
+            }
             for (unsigned int i = 0; i < height; i++)
             {
                 for (unsigned int j = 0; j < width; j++)
@@ -5337,7 +5642,8 @@ namespace
             }
 
             const char *material = material_name(bsp, soup.material_id);
-            unsigned int lightmap_sample_size = (settings.map_version == 1) ? patch_sample_size<DrawVertex>(bsp, soup, map_size) : 0;
+            unsigned int lightmap_sample_size = (settings.map_version != 1) ? 0 :
+                settings.face_sample_sizes ? coarse_sample_size(soup_sample_size<DrawVertex>(bsp, soup)) : patch_sample_size<DrawVertex>(bsp, soup, map_size);
 
             // vertices are split where normals differ; those are not written, so vertices which only
             // differ in their normal are welded to get longer strips (fewer patches)
@@ -5435,6 +5741,10 @@ namespace
                 if (settings.map_brushes && settings.snap_terrain)
                 {
                     snapped += snap_to_brush_corners(vertices, triangles, lookup, moved);
+                }
+                if (settings.lift_thin_terrain)
+                {
+                    terrain_vertices_lifted += lift_thin_fans(vertices, triangles, moved);
                 }
 
                 // triangles which did not collide in the original are written as separate,
@@ -6373,6 +6683,118 @@ namespace
         }
     };
 
+    // A brush touching a face cuts a hole into it. The narrow end of a slab, plank or wall against
+    // the sky gives a long thin hole, and q3map cannot triangulate the merged sky polygon around it
+    // ("code bug: triangulation failed!", "Problem face"). Such faces (at most NARROW across) are
+    // moved GAP into their brush, so they no longer touch the sky face (separate_touching_faces).
+    // Only against sky: the sky brushes still seal the map behind the gap, so it cannot leak.
+    // test_custom_map.py did this at the polygons q3map reported (repair_sky_contact).
+    class SkyContacts
+    {
+    public:
+        static const double NARROW, GAP;
+
+        void build(BSP_Handle *bsp, const Model &model, const std::vector<unsigned int> &offsets)
+        {
+            std::vector<BrushPlane> planes;
+            for (unsigned int b = model.brushes_offset; b < model.brushes_offset + model.brushes_size && b < bsp->size(BRUSHES); b++)
+            {
+                brush_planes(bsp, b, offsets, planes);
+                if (planes.size() < 6)
+                {
+                    continue;
+                }
+                for (int i = 0; i < 6; i++)
+                {
+                    if (sky(bsp, planes[i].material_id))
+                    {
+                        Face face;
+                        face.side = i;
+                        face.value = planes[i].distance * ((i % 2) ? 1.0 : -1.0);
+                        bounds(planes, face.mins, face.maxs);
+                        faces.push_back(face);
+                    }
+                }
+            }
+        }
+
+        // moves the faces of a (not sky) brush that press against a sky face; returns how many
+        unsigned int separate(BSP_Handle *bsp, std::vector<BrushPlane> &planes) const
+        {
+            if (faces.empty() || planes.size() < 6)
+            {
+                return 0;
+            }
+            for (int i = 0; i < 6; i++)
+            {
+                if (sky(bsp, planes[i].material_id))
+                {
+                    return 0;
+                }
+            }
+            Position mins, maxs;
+            bounds(planes, mins, maxs);
+            unsigned int moved = 0;
+            for (int i = 0; i < 6; i++)
+            {
+                int axis = i / 2;
+                double value = planes[i].distance * ((i % 2) ? 1.0 : -1.0);
+                double thickness = component(maxs, axis) - component(mins, axis);
+                int a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+                double w1 = component(maxs, a1) - component(mins, a1), w2 = component(maxs, a2) - component(mins, a2);
+                if (thickness < 4.0 * GAP || std::min(w1, w2) > NARROW)
+                {
+                    continue;
+                }
+                for (size_t f = 0; f < faces.size(); f++)
+                {
+                    const Face &face = faces[f];
+                    // the sky face looks the other way, in the same plane, around this face
+                    if (face.side / 2 != axis || face.side % 2 == i % 2 || fabs(face.value - value) > 0.01 ||
+                        component(mins, a1) < component(face.mins, a1) - 0.01 || component(maxs, a1) > component(face.maxs, a1) + 0.01 ||
+                        component(mins, a2) < component(face.mins, a2) - 0.01 || component(maxs, a2) > component(face.maxs, a2) + 0.01)
+                    {
+                        continue;
+                    }
+                    planes[i].distance -= GAP;
+                    moved++;
+                    break;
+                }
+            }
+            return moved;
+        }
+
+    private:
+        struct Face
+        {
+            int side; // 0 -x, 1 +x, 2 -y, 3 +y, 4 -z, 5 +z (outward)
+            double value;
+            Position mins, maxs;
+        };
+        std::vector<Face> faces;
+
+        static bool sky(BSP_Handle *bsp, unsigned int material_id)
+        {
+            std::string name = material_name(bsp, material_id);
+            std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+            return name.find("sky") != std::string::npos;
+        }
+
+        static double component(const Position &p, int axis)
+        {
+            return axis == 0 ? p.x : axis == 1 ? p.y : p.z;
+        }
+
+        static void bounds(const std::vector<BrushPlane> &planes, Position &mins, Position &maxs)
+        {
+            mins = Position(-planes[0].distance, -planes[2].distance, -planes[4].distance);
+            maxs = Position(planes[1].distance, planes[3].distance, planes[5].distance);
+        }
+    };
+
+    const double SkyContacts::NARROW = 16.0;
+    const double SkyContacts::GAP = 0.25;
+
     // writes one face of a brush through a, b, c, turned so its normal points away from inside
     void write_sealing_face(FILE *output, Position a, const Position &b, Position c, const Position &inside, const Settings &settings)
     {
@@ -7025,7 +7447,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
             fprintf(stderr, "WARNING: no texture images found in the .pk3 files of `%s', brush textures are not aligned\n", settings.game_path.c_str());
         }
     }
-    unsigned int faces_aligned = 0, faces_unaligned = 0, faces_hidden = 0;
+    unsigned int faces_aligned = 0, faces_unaligned = 0, faces_hidden = 0, faces_coarse = 0, faces_separated = 0;
     unsigned int portals_written = 0;
 
     // collision surfaces of the solid patches (CoD1), shared by all models
@@ -7046,10 +7468,15 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
 
     // curves (CoD1), fitted from their draw triangles
     CurveSet curves;
+    unsigned int flat_curves_lifted = 0;
     if (settings.map_version == 1 && bsp->cod_version == 1 && settings.map_triangles)
     {
         curves.approximate = settings.approximate_curves;
         curves.build(bsp);
+        if (settings.lift_flat_curves)
+        {
+            flat_curves_lifted = curves.lift_overlapping_flat();
+        }
     }
 
     // cullgroups (CoD1): their soups are written in func_cullgroup entities, not in the world
@@ -7104,10 +7531,11 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
             face_textures.build(bsp, model, texture_sizes);
         }
         DrawnFaceLookup drawn_faces;
-        if (settings.map_version == 1 && settings.caulk_hidden_faces)
+        if (settings.map_version == 1 && (settings.caulk_hidden_faces || settings.face_sample_sizes))
         {
             drawn_faces.build(bsp, model);
         }
+        std::unordered_map<int, unsigned int> soup_sample_sizes; // face_sample_sizes: per soup
 
         // the brushes of the cullgroups (world only), collected per entity in temporary files
         std::vector<int> brush_groups;
@@ -7127,6 +7555,12 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
             }
         }
 
+        SkyContacts sky_contacts;
+        if (m == 0 && have_brushes && settings.map_brushes && settings.separate_touching_faces && settings.map_version == 1)
+        {
+            sky_contacts.build(bsp, model, offsets);
+        }
+
         if (have_brushes && settings.map_brushes)
         {
             for (unsigned int b = model.brushes_offset; b < model.brushes_offset + model.brushes_size && b < bsp->size(BRUSHES); b++)
@@ -7143,6 +7577,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                     fprintf(stderr, "WARNING: brush %u has only %u sides, skipped\n", b, (unsigned int) planes.size());
                     brush_failed++;
                     continue;
+                }
+                if (m == 0 && settings.separate_touching_faces && settings.map_version == 1)
+                {
+                    faces_separated += sky_contacts.separate(bsp, planes);
                 }
                 lookup.add(planes);
                 if (m == 0 && is_structural(material_contents(bsp, bsp->array<Brush>(BRUSHES)[b].material_id)))
@@ -7180,6 +7618,39 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                         faces_unaligned++;
                     }
                 }
+                // the lightmap sample size of the original, where it is coarse (face_sample_sizes)
+                std::vector<unsigned int> side_sample_sizes(side_materials.size(), 0);
+                if (settings.map_version == 1 && settings.face_sample_sizes)
+                {
+                    for (size_t i = 0; i < side_materials.size(); i++)
+                    {
+                        if (!strncmp(brush_side_texture(bsp, side_materials[i]), "textures/common/", 16))
+                        {
+                            continue;
+                        }
+                        BrushPlane plane;
+                        plane.normal = map_plane_normal(side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2]);
+                        plane.distance = dot(plane.normal, side_points[i * 3]);
+                        plane.material_id = side_materials[i];
+                        int soup = drawn_faces.soup(side_windings[i], plane, bsp);
+                        if (soup < 0)
+                        {
+                            continue;
+                        }
+                        std::unordered_map<int, unsigned int>::const_iterator known = soup_sample_sizes.find(soup);
+                        if (known == soup_sample_sizes.end())
+                        {
+                            const TriangleSoup *all_soups = bsp->array<TriangleSoup>(TRIANGLESOUPS);
+                            known = soup_sample_sizes.insert(std::make_pair(soup, coarse_sample_size(soup_sample_size<DrawVertex1>(bsp, all_soups[soup])))).first;
+                        }
+                        side_sample_sizes[i] = known->second;
+                        if (known->second)
+                        {
+                            faces_coarse++;
+                        }
+                    }
+                }
+
                 // faces the original compile did not draw are written as caulk
                 std::vector<bool> side_hidden(side_materials.size(), false);
                 if (settings.map_version == 1 && settings.caulk_hidden_faces)
@@ -7269,7 +7740,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
                 for (size_t k = 0; k < side_materials.size(); k++)
                 {
                     size_t i = k == 0 ? first : (k <= first ? k - 1 : k);
-                    write_brush(target, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], side_hidden[i] ? "textures/common/caulk" : brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]), side_hidden[i] || side_textures[i].empty() ? NULL : &side_textures[i][0]);
+                    write_brush(target, side_points[i * 3], side_points[i * 3 + 1], side_points[i * 3 + 2], side_hidden[i] ? "textures/common/caulk" : brush_side_texture(bsp, side_materials[i]), settings, material_contents(bsp, side_materials[i]), side_hidden[i] || side_textures[i].empty() ? NULL : &side_textures[i][0], side_hidden[i] ? 0 : side_sample_sizes[i]);
                 }
 
                 fprintf(target, "}\n");
@@ -7391,6 +7862,14 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     if (!texture_sizes.empty())
     {
         printf("    %u brush faces with recovered texture alignment, %u without (not drawn, or image unreadable)\n", faces_aligned, faces_unaligned);
+        if (faces_separated)
+        {
+            printf("    %u brush faces against the sky moved %g units into their brush\n", faces_separated, SkyContacts::GAP);
+        }
+        if (faces_coarse)
+        {
+            printf("    %u brush faces written with the original's coarser lightmap sample size\n", faces_coarse);
+        }
         if (faces_hidden)
         {
             printf("    %u brush faces written as caulk (the original compile did not draw them)\n", faces_hidden);
@@ -7407,7 +7886,31 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     printf("    %u triangles written, %u skipped (part of a brush face)\n", triangles_written - triangles_covered, triangles_skipped);
     if (grid_set)
     {
-        printf("    %u terrain grids written from the patch collision lump (%u not whole grids or not drawn), %u draw triangles covered by them\n", (unsigned int) grids.grids.size(), grids.rejected, triangles_covered);
+        printf("    %u terrain grids written from the patch collision lump (%u not whole grids or not drawn), %u draw triangles covered by them\n", (unsigned int) grids.grids.size(), grids.rejected - grids.dense, triangles_covered);
+        if (grids.dense)
+        {
+            printf("    %u terrain grids much finer than the drawn terrain written as their draw triangles\n", grids.dense);
+        }
+    }
+    if (sliver_patches_dropped)
+    {
+        printf("    %u terrain patches of slivers only dropped (thinner than %g units)\n", sliver_patches_dropped, SLIVER_HEIGHT);
+    }
+    if (settings.map_version == 1 && bsp->cod_version == 1 && bsp->size(TRIANGLESOUPS))
+    {
+        printf("    lightmap sample size of the original: about %g units per texel (q3map -samplesize)\n", map_sample_size<DrawVertex1>(bsp));
+    }
+    if (terrain_vertices_lifted)
+    {
+        printf("    %u terrain vertices lifted about %g units (the middle of triangles thinner than %g units)\n", terrain_vertices_lifted, FAN_LIFT, THIN_FAN);
+    }
+    if (flat_curves_lifted)
+    {
+        printf("    %u flat curves on a coplanar curve moved 0.5 units forward\n", flat_curves_lifted);
+    }
+    if (thin_strips_dropped)
+    {
+        printf("    %u flat terrain strips dropped (narrower than %g units)\n", thin_strips_dropped, THIN_STRIP);
     }
     if (triangles_snapped)
     {
@@ -7428,8 +7931,74 @@ void map_triangles(BSP_Handle *bsp, FILE *output, const Settings &settings, unsi
     (void) entity_i;
 }
 
+namespace
+{
+    // Point entities in the original's solid or outside space (a leaf of cluster -1) with no brush
+    // there: added to the BSP after it was compiled sealed (an entity editor), so q3map would find
+    // the decompiled map leaking from them and skip vis. Only for originals with vis: those were
+    // compiled sealed; one without vis may have leaked from the start.
+    class StrayEntityTest
+    {
+    public:
+        explicit StrayEntityTest(BSP_Handle *bsp) : tree(bsp), active(false)
+        {
+            const VisibilityWord *vis = bsp->array<VisibilityWord>(VISIBILITY);
+            if (!vis || bsp->size(VISIBILITY) < 2 || vis[0].value <= 1 || !bsp->size(NODES) || !bsp->size(LEAVES) ||
+                !bsp->size(PLANES) || !bsp->size(BRUSHES) || !bsp->size(BRUSHSIDES))
+            {
+                return;
+            }
+            std::vector<unsigned int> offsets = brushside_offsets(bsp);
+            if (offsets.back() > bsp->size(BRUSHSIDES))
+            {
+                return;
+            }
+            for (unsigned int b = 0; b < bsp->size(BRUSHES); b++)
+            {
+                std::vector<BrushPlane> planes;
+                brush_planes(bsp, b, offsets, planes);
+                if (planes.size() >= 6)
+                {
+                    brushes.push_back(planes);
+                }
+            }
+            active = true;
+        }
+
+        bool stray(const Position &p) const
+        {
+            if (!active || tree.cluster(p) >= 0)
+            {
+                return false;
+            }
+            const double ON = 0.1; // an entity on a brush face (a spawn on the floor) is in it
+            for (size_t b = 0; b < brushes.size(); b++)
+            {
+                bool inside = true;
+                for (size_t i = 0; i < brushes[b].size() && inside; i++)
+                {
+                    inside = dot(brushes[b][i].normal, p) - brushes[b][i].distance <= ON;
+                }
+                if (inside)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+    private:
+        OriginalTree tree;
+        std::vector<std::vector<BrushPlane> > brushes;
+        bool active;
+    };
+}
+
 void map_entities(BSP_Handle *bsp, FILE *output, const Settings &settings, unsigned int &entity_i, std::list<Entity> &entities)
 {
+    StrayEntityTest *stray_test = (settings.map_version == 1 && settings.comment_stray_entities) ? new StrayEntityTest(bsp) : NULL;
+    std::vector<std::string> strays;
+
     printf("  Entities...");
     retrieve_cursor_position();
 
@@ -7453,6 +8022,25 @@ void map_entities(BSP_Handle *bsp, FILE *output, const Settings &settings, unsig
         if ((is_model && !settings.map_models) || (is_spawn && !settings.map_spawns) || (!is_model && !is_spawn && !settings.map_entities))
         {
             continue;
+        }
+
+        if (stray_test)
+        {
+            pair = (*entity).pairs.find("origin");
+            Position origin;
+            if (pair != (*entity).pairs.end() && sscanf(pair->second.c_str(), "%lf %lf %lf", &origin.x, &origin.y, &origin.z) == 3 &&
+                stray_test->stray(origin))
+            {
+                strays.push_back(classname + " at (" + pair->second + ")");
+                // commented out: q3map would find the map leaking from it (see StrayEntityTest)
+                fprintf(output, "// entity outside the map (added after the original was compiled), commented out:\n// {\n");
+                for (pair = (*entity).pairs.begin(); pair != (*entity).pairs.end(); pair++)
+                {
+                    fprintf(output, "// \"%s\" \"%s\"\n", (*pair).first.c_str(), (*pair).second.c_str());
+                }
+                fprintf(output, "// }\n");
+                continue;
+            }
         }
 
         if (entity_i || settings.map_version > 1)
@@ -7488,4 +8076,14 @@ void map_entities(BSP_Handle *bsp, FILE *output, const Settings &settings, unsig
 
     restore_cursor_position();
     printf("100.0%%\n");
+    delete stray_test;
+    if (!strays.empty())
+    {
+        printf("%u entities outside the map commented out (added to the BSP after it was compiled; q3map would\n"
+               "  find the map leaking from them). Move them into the map or delete them:\n", (unsigned int) strays.size());
+        for (size_t i = 0; i < strays.size(); i++)
+        {
+            printf("    %s\n", strays[i].c_str());
+        }
+    }
 }

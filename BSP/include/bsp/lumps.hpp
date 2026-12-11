@@ -226,6 +226,14 @@ namespace BSP
         void write(FILE *output) const;
     };
 
+    // CoD1 lump 28, read as words: cluster count, bytes per row, then the rows
+    struct VisibilityWord
+    {
+        int value;
+
+        void write(FILE *output) const;
+    };
+
     struct LeafBrush
     {
         int unknown;

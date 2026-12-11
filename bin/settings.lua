@@ -36,6 +36,30 @@ drop_sliver_faces = 1	-- 1 drops brush faces thinner than 0.25 units when the br
 seal_like_original = 1	-- CoD1: 1 puts caulk brushes behind surfaces that sealed the original map without a
 						-- brush (terrain, faces of brushes the BSP does not keep); without them it leaks
 
+comment_stray_entities = 1	-- CoD1: 1 writes point entities that sit outside the original's sealed space (added
+						-- to the BSP after it was compiled) as comments, with a warning: q3map would find
+						-- the map leaking from them and skip vis. Only for originals compiled with vis
+
+drop_sliver_patches = 1	-- CoD1: 1 drops terrain patches whose triangles are all thinner than 0.3 units
+						-- (split along either diagonal): invisible, and q3map fails to triangulate them
+
+drop_thin_strips = 1	-- CoD1: 1 drops flat terrain patches less than 1 unit wide (a fascia along an
+						-- eave): q3map merges them into one long polygon it cannot triangulate
+
+lift_flat_curves = 1	-- CoD1: 1 moves flat curves that lie on another coplanar surface 0.5 units to
+						-- their front (q3map merges them with it into slivers)
+
+lift_thin_terrain = 1	-- CoD1: 1 moves the middle vertex of terrain triangles thinner than 0.3 units
+						-- about 0.5 units off the surface, so q3map does not merge the thin fans of the
+						-- original compile with the ground around (its triangulation fails on them)
+
+face_sample_sizes = 1	-- CoD1: 1 writes the lightmap sample size of the original on brush faces and patches
+						-- it lit clearly coarser than 16 units per texel; compiled with -samplesize 16 (the
+						-- default) large maps run out of lightmap space otherwise (Lightmap allocation failed,
+						-- MAX_MAP_LIGHTING)
+separate_touching_faces = 1	-- CoD1: 1 moves a thin brush's face that cuts a long thin hole into another
+						-- brush's face 0.25 units into its brush (q3map cannot triangulate the hole)
+
 terrain_from_collision = 1	-- CoD1: 1 writes the colliding terrain as the original grids, stored exactly in the
 						-- patch collision lump (the drawn terrain is simplified, it gives many small patches)
 

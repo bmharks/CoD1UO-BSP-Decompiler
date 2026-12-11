@@ -296,6 +296,55 @@ int initialise_settings(Settings &settings, const char *filename)
         }
         lua_pop(lua_state, 1);
 
+        lua_getglobal(lua_state, "drop_sliver_patches");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.drop_sliver_patches = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        lua_getglobal(lua_state, "drop_thin_strips");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.drop_thin_strips = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        lua_getglobal(lua_state, "lift_flat_curves");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.lift_flat_curves = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        lua_getglobal(lua_state, "lift_thin_terrain");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.lift_thin_terrain = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        lua_getglobal(lua_state, "face_sample_sizes");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.face_sample_sizes = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        lua_getglobal(lua_state, "separate_touching_faces");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.separate_touching_faces = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
+        lua_getglobal(lua_state, "comment_stray_entities");
+        if (lua_isnumber(lua_state, -1))
+        {
+            settings.comment_stray_entities = lua_tonumber(lua_state, -1);
+        }
+        lua_pop(lua_state, 1);
+
         lua_getglobal(lua_state, "seal_like_original");
         if (lua_isnumber(lua_state, -1))
         {

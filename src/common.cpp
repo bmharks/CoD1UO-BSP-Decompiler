@@ -234,7 +234,7 @@ static std::string format_parameter(double value)
     return (text == "-0") ? "0" : text;
 }
 
-void write_brush(FILE *output, Position position1, Position position2, Position position3, const char *texture, const Settings &settings, unsigned int contents, const double *texture_parameters)
+void write_brush(FILE *output, Position position1, Position position2, Position position3, const char *texture, const Settings &settings, unsigned int contents, const double *texture_parameters, unsigned int sample_size)
 {
     bool is_tool = false;
     if (tool_texture(texture, settings.map_version))
@@ -272,14 +272,14 @@ void write_brush(FILE *output, Position position1, Position position2, Position 
         // structural brushes are not solid, which keeps the number of vis clusters down
         static const double no_parameters[5] = { 0.0, 0.0, 0.0, 1.0, 1.0 };
         const double *t = texture_parameters ? texture_parameters : no_parameters;
-        fprintf(output, " ( %s %s %s ) ( %s %s %s ) ( %s %s %s ) %s %s %s %s %s %s %u 0 0 0\n",
+        fprintf(output, " ( %s %s %s ) ( %s %s %s ) ( %s %s %s ) %s %s %s %s %s %s %u 0 0 %u\n",
             p[0].c_str(), p[1].c_str(), p[2].c_str(),
             p[3].c_str(), p[4].c_str(), p[5].c_str(),
             p[6].c_str(), p[7].c_str(), p[8].c_str(),
             name.c_str(),
             format_parameter(t[0]).c_str(), format_parameter(t[1]).c_str(), format_parameter(t[2]).c_str(),
             format_parameter(t[3]).c_str(), format_parameter(t[4]).c_str(),
-            contents
+            contents, sample_size // the face's lightmap sample size (0: q3map's -samplesize)
         );
     }
 }

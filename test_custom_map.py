@@ -22,6 +22,8 @@ usage: ./test_custom_map.py <custom.pk3> [options]
                  too) and no limit on hangs
   --always-grid  q3map bsp with the 1024 unit block grid from the start (by default -blocksize 0
                  first and the grid as a retry; see compile_map)
+  --stock        compile as a mapper would: q3map with its defaults (the block grid), once; no
+                 repairs, no retries, no stray entities kept out. What the decompiler does alone.
   --decompiler P another bsp_decompiler build than bin/bsp_decompiler (for comparisons)
   --with P.pk3   another .pk3 the map takes textures, shaders or models from (e.g. a texture
                  pack); can be given more than once. Used for compiling only, not packed.
@@ -277,14 +279,15 @@ def limit_decompiler_memory():
     resource.setrlimit(resource.RLIMIT_AS, (DECOMPILER_MEMORY, DECOMPILER_MEMORY))
 
 
-DECOMPILER_FIXES = ('snap_terrain', 'weld_terrain', 'caulk_hidden_faces', 'drop_sliver_faces', 'terrain_from_collision', 'approximate_curves')
+DECOMPILER_FIXES = ('snap_terrain', 'weld_terrain', 'caulk_hidden_faces', 'drop_sliver_faces', 'terrain_from_collision', 'approximate_curves',
+                    'drop_sliver_patches', 'drop_thin_strips', 'lift_flat_curves', 'lift_thin_terrain', 'separate_touching_faces', 'face_sample_sizes')
 
 
 # bsp failures a decompile with exact plane points may get past (the triangulation bug, its hangs)
 EXACT_POINTS_RETRY = re.compile(r'^(?!vis:).*(triangulation failed|Problem face|Degenerate triangle|TIMEOUT)')
 
 
-def decompile(bsp, folder, portals, fixes=True, exact_points=False):
+def decompile(bsp, folder, portals, fixes=True, exact_points=False, strays=True):
     """bsp -> .map with bin/bsp_decompiler; returns the .map path"""
     os.makedirs(folder, exist_ok=True)
     shutil.copy(DECOMPILER, os.path.join(folder, 'bsp_decompiler'))
@@ -314,7 +317,10 @@ def decompile(bsp, folder, portals, fixes=True, exact_points=False):
         text = open(log, errors='replace').read().replace('\r', '\n')
         last = [l.strip() for l in text.split('\n') if l.strip() and '%' not in l][-1:]
         fail('decompiler failed (exit %s): %s' % (code, last[0] if last else 'no output'), 'decompile', folder)
-    strip_stray_entities(data, bsp)
+    if strays:
+        collect_stray_entities(data)
+    elif os.path.exists(data + '.strays'):
+        os.remove(data + '.strays')
     return data
 
 
@@ -323,93 +329,21 @@ def read_lumps(data):
     return [struct.unpack_from('<II', data, 8 + 8 * i)[::-1] for i in range(33)]
 
 
-def stray_entity_test(bsp):
-    """a function telling whether a point is in the original's solid or outside space (cluster -1)
-    with no brush there: an entity there makes the recompiled map leak (the original compile did
-    not see it: added to the bsp afterwards). None when the original has no tree."""
-    data = open(bsp, 'rb').read()
-    lumps = read_lumps(data)
-
-    def records(lump, fmt):
-        offset, length = lumps[lump]
-        size = struct.calcsize(fmt)
-        return [struct.unpack_from(fmt, data, offset + k * size) for k in range(length // size)]
-    planes, nodes, leaves = records(2, '<4f'), records(20, '<9i'), records(21, '<9i')
-    sides, brushes = records(3, '<fI'), records(4, '<HH')
-    if not nodes or not leaves or not planes:
-        return None
-    first, total = [], 0
-    for b in brushes:
-        first.append(total)
-        total += b[0]
-
-    def in_brush(p):
-        for b, (count, _) in enumerate(brushes):
-            f = first[b]
-            if count < 6 or f + count > len(sides):
-                continue
-            bounds = [sides[f + k][0] for k in range(6)]  # -x +x -y +y -z +z: mins and maxs
-            if not all(bounds[2 * a] - 0.1 <= p[a] <= bounds[2 * a + 1] + 0.1 for a in range(3)):
-                continue
-            inside = True
-            for k in range(6, count):
-                plane = struct.unpack_from('<I', struct.pack('<f', sides[f + k][0]))[0]
-                if plane < len(planes):
-                    a, b2, c, d = planes[plane]
-                    if a * p[0] + b2 * p[1] + c * p[2] - d > 0.1:
-                        inside = False
-                        break
-            if inside:
-                return True
-        return False
-
-    def stray(p):
-        n = 0
-        for _ in range(4096):
-            if n < 0:
-                break
-            if n >= len(nodes) or nodes[n][0] >= len(planes):
-                return False
-            a, b, c, d = planes[nodes[n][0]]
-            n = nodes[n][1] if a * p[0] + b * p[1] + c * p[2] - d >= 0 else nodes[n][2]
-        leaf = -n - 1
-        return 0 <= leaf < len(leaves) and leaves[leaf][0] < 0 and not in_brush(p)
-    return stray
+STRAY = re.compile(r'// entity outside the map[^\n]*\n// \{\n((?:// "[^"\n]*" "[^"\n]*"\n)*)// \}\n')
 
 
-def strip_stray_entities(map_path, bsp):
-    """Moves the point entities that sit in the original's solid or outside space (stray_entity_test)
-    from the .map to <map>.strays: q3map would find the map leaking from them (and write no portal
-    file for vis). compile_map puts them back into the compiled bsp. Only for originals with vis:
-    those were compiled sealed, so such entities were added afterwards."""
+def collect_stray_entities(map_path):
+    """The decompiler writes the point entities outside the original's sealed space (added to the
+    bsp after it was compiled: q3map would find the map leaking from them) as comments
+    (comment_stray_entities). Copies them to <map>.strays, for compile_map to put them into the
+    compiled bsp, so the test pk3 keeps all the original's entities. Returns how many."""
     strays_path = map_path + '.strays'
     if os.path.exists(strays_path):
         os.remove(strays_path)
-    if not bsp_has_vis(bsp):
-        return 0
-    stray = stray_entity_test(bsp)
-    if not stray:
-        return 0
-    text = open(map_path, encoding='latin-1').read()
-    kept, moved = [], []
-    # the decompiler writes "// entity N\n{\n...\n}\n"; point entities have no braces inside
-    parts = re.split(r'(?m)^(?=// entity \d+\n)', text)
-    for part in parts:
-        m = re.match(r'// entity \d+\n\{\n((?:"[^"\n]*" "[^"\n]*"\n)*)\}\n?$', part)
-        origin = re.search(r'(?m)^"origin" "(\S+) (\S+) (\S+)"$', m.group(1)) if m else None
-        if origin and '"classname" "worldspawn"' not in m.group(1):
-            try:
-                p = [float(v) for v in origin.groups()]
-            except ValueError:
-                p = None
-            if p and stray(p):
-                moved.append('{\n' + m.group(1) + '}\n')
-                continue
-        kept.append(part)
-    if moved:
-        open(map_path, 'w', encoding='latin-1').write(''.join(kept))
-        open(strays_path, 'w', encoding='latin-1').write(''.join(moved))
-    return len(moved)
+    blocks = ['{\n' + re.sub(r'(?m)^// ', '', m.group(1)) + '}\n' for m in STRAY.finditer(open(map_path, encoding='latin-1').read())]
+    if blocks:
+        open(strays_path, 'w', encoding='latin-1').write(''.join(blocks))
+    return len(blocks)
 
 
 def insert_entities(bsp, entities):
@@ -1088,6 +1022,14 @@ DECOMPILER_FIX_COUNTS = (
     (r'(\d+) terrain grids written from the patch collision lump', '%s terrain grids from collision'),
     (r'(\d+) terrain vertices moved onto brush corners', '%s terrain vertices snapped'),
     (r'(\d+) terrain vertices welded', '%s terrain vertices welded'),
+    (r'(\d+) entities outside the map commented out', '%s entities outside the map commented out'),
+    (r'(\d+) terrain grids much finer than the drawn terrain', '%s dense terrain grids written as triangles'),
+    (r'(\d+) terrain patches of slivers only dropped', '%s sliver terrain patches dropped'),
+    (r'(\d+) flat terrain strips dropped', '%s thin terrain strips dropped'),
+    (r'(\d+) flat curves on a coplanar curve moved', '%s flat curves moved'),
+    (r'(\d+) terrain vertices lifted about', '%s thin terrain fan vertices lifted'),
+    (r'(\d+) brush faces against the sky moved', '%s brush faces moved off the sky'),
+    (r'(\d+) brush faces written with the original.s coarser lightmap', '%s brush faces with coarse sample size'),
 )
 
 
@@ -1127,8 +1069,11 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
     -blocksize 0 (readme, "Turning things on/off"), so that is back: -blocksize 0 first, the grid
     when the triangulation fails, the bsp ends in MAX_WINDINGS_PER_CELL, or a vis leaf has too many
     portals or faces. --always-grid (options.always_grid) uses the grid from the start."""
+    # --stock: as a mapper compiles the decompiled map: q3map with its defaults (the block grid),
+    # once, no repairs and no retries; what the decompiler achieves on its own
+    stock = getattr(options, 'stock', False)
     if block_grid is None:
-        block_grid = getattr(options, 'always_grid', False)
+        block_grid = stock or getattr(options, 'always_grid', False)
     retry_grid = not block_grid
     maps = os.path.join(GAME, 'uo', 'maps', 'test')
     os.makedirs(maps, exist_ok=True)
@@ -1145,7 +1090,7 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
     bsp_timeout = timeout if no_limits else min(timeout, getattr(options, 'bsp_timeout', None) or BSP_TIMEOUT * 60)
     built, repaired, lifted, state, hangs = None, 0, 0, {}, 0
     fixes = decompiler_fixes(map_file)
-    for samplesize in sorted({options.samplesize, 32}):
+    for samplesize in [options.samplesize] if stock else sorted({options.samplesize, 32}):
         for attempt in range(MAX_REPAIRS + 1):
             log = os.path.join(logs, '%sbsp_%d%s.log' % ('' if block_grid else 'noblock_', samplesize, '_repair%d' % attempt if attempt else ''))
             print('    q3map bsp (samplesize %d%s)...' % (samplesize, '' if block_grid else ', blocksize 0'), flush=True)
@@ -1172,6 +1117,8 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
                     with open(log, 'a') as out:
                         out.write('q3map hung %d times (TIMEOUT after %d s each): given up; --no-limits to keep trying\n' % (hangs, bsp_timeout))
                     break
+            if stock:
+                break
             removed, moved = repair_triangulation(os.path.join(maps, new_name + '.map'), log, state)
             if not removed and not moved:
                 break
@@ -1228,7 +1175,7 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
             light = 'lit (flare)'
         else:
             light = 'flare failed, see logs'
-    # the entities strip_stray_entities kept from q3map go into the finished bsp
+    # the entities the decompiler commented out (collect_stray_entities) go into the finished bsp
     strays = 0
     if os.path.exists(map_file + '.strays'):
         entities = open(map_file + '.strays', encoding='latin-1').read()
@@ -1392,7 +1339,8 @@ def test_pk3(custom, options, quiet=False, wine=True):
                 for attempt in ([True, False] if options.portals else [False]):
                     portals = attempt
                     say('    decompiling (portals %s)...' % ('on' if portals else 'off'))
-                    map_file = decompile(os.path.join(original, member), os.path.join(logs, 'decompile'), portals)
+                    map_file = decompile(os.path.join(original, member), os.path.join(logs, 'decompile'), portals,
+                                         strays=not options.stock)
                     # q3map takes a dot in the map name for an extension: compiled without, packed with
                     result = compile_map(map_file, new.replace('.', '_'), logs, options, bsp_has_vis(os.path.join(original, member)))
                     if 'failed' not in result and portals and result['dropped']:
@@ -1401,7 +1349,9 @@ def test_pk3(custom, options, quiet=False, wine=True):
                     if 'failed' not in result or not portals:
                         break
                     say('    q3map failed with portals: again without portals')
-                if 'failed' in result and EXACT_POINTS_RETRY.search(result['failed']):
+                if options.stock:
+                    pass  # no retries
+                elif 'failed' in result and EXACT_POINTS_RETRY.search(result['failed']):
                     # q3map's triangulation bug reacts to tiny changes of the brush planes: the plane
                     # points written exactly on the planes (exact_plane_points) are another chance
                     say('    failed in bsp: again with exact plane points')
@@ -1410,7 +1360,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
                     if 'failed' not in exact:
                         result = exact
                         result['exact_points'] = True
-                if 'failed' in result:
+                if 'failed' in result and not options.stock:
                     # the decompiler fixes may be what breaks this map: once more without them
                     say('    failed: again without the decompiler fixes (%s)' % ', '.join(DECOMPILER_FIXES))
                     map_file = decompile(os.path.join(original, member), os.path.join(logs, 'decompile'), portals, fixes=False)
@@ -1418,7 +1368,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
                     if 'failed' not in without:
                         result = without
                         result['no_fixes'] = True
-                if not options.portals and 'failed' in result and 'MAX_WINDINGS_PER_CELL' in result['failed']:
+                if not options.portals and not options.stock and 'failed' in result and 'MAX_WINDINGS_PER_CELL' in result['failed']:
                     # without portals the map is one cell, too many surfaces for it: with the cells back
                     say('    too many surfaces for one cell: again with portals')
                     map_file = decompile(os.path.join(original, member), os.path.join(logs, 'decompile'), True)
@@ -1463,7 +1413,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
 
 def default_options(**changes):
     options = argparse.Namespace(suffix='1', portals=False, full_vis=False, no_light=False, samplesize=16, extra=[], output=None, timeout=None,
-                                 bsp_timeout=None, no_limits=False, always_grid=False, decompiler=None)
+                                 bsp_timeout=None, no_limits=False, always_grid=False, decompiler=None, stock=False)
     for key, value in changes.items():
         setattr(options, key, value)
     return options
@@ -1482,6 +1432,7 @@ def main():
     parser.add_argument('--bsp-timeout', type=float, default=BSP_TIMEOUT, metavar='MINUTES')
     parser.add_argument('--no-limits', action='store_true')
     parser.add_argument('--always-grid', action='store_true')
+    parser.add_argument('--stock', action='store_true')
     parser.add_argument('--decompiler', metavar='PATH')
     options = parser.parse_args()
     options.output = None

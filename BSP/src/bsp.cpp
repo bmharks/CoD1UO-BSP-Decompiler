@@ -142,6 +142,7 @@ namespace BSP
         lump_reference[20] = NODES;
         lump_reference[21] = LEAVES;
         lump_reference[27] = MODELS;
+        lump_reference[28] = VISIBILITY;
         lump_reference[29] = ENTITIES;
 
         lumps[MATERIALS] =          new Lump<Material>;
@@ -176,6 +177,7 @@ namespace BSP
         lumps[PATCHCOLLISIONVERTICES] = new Lump<PatchCollisionVertex>;
         lumps[PATCHCOLLISIONINDICES] =  new Lump<PatchCollisionIndex>;
         lumps[MODELS] =             new Lump<Model>;
+        lumps[VISIBILITY] =         new Lump<VisibilityWord>;
         lumps[ENTITIES] =           new Lump<Entity>;
     }
 

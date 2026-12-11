@@ -44,6 +44,13 @@ struct Settings
     bool drop_sliver_faces; // drop brush faces thinner than 0.1 units (if the brush stays nearly the same)
     bool seal_like_original; // CoD1: caulk brushes behind surfaces that sealed the original without a brush
     bool exact_plane_points; // brush plane points placed exactly on their planes (else corners with 4 decimals)
+    bool comment_stray_entities; // CoD1: point entities outside the original's sealed space written as comments
+    bool drop_sliver_patches; // CoD1: terrain patches whose triangles are all slivers are not written
+    bool drop_thin_strips; // CoD1: flat terrain patches narrower than 1 unit are not written
+    bool lift_flat_curves; // CoD1: flat curves on a coplanar surface moved forward
+    bool lift_thin_terrain; // CoD1: the middle vertex of thin terrain triangles moved off the surface
+    bool face_sample_sizes; // CoD1: the original's lightmap sample size written on surfaces lit coarser than 16
+    bool separate_touching_faces; // CoD1: brush faces touching another brush's face over a sliver moved apart
 
     Settings() :
         pause(false),
@@ -79,7 +86,14 @@ struct Settings
         caulk_hidden_faces(true),
         drop_sliver_faces(true),
         seal_like_original(true),
-        exact_plane_points(false)
+        exact_plane_points(false),
+        comment_stray_entities(true),
+        drop_sliver_patches(true),
+        drop_thin_strips(true),
+        lift_flat_curves(true),
+        lift_thin_terrain(true),
+        face_sample_sizes(true),
+        separate_touching_faces(true)
     {
     }
 };
