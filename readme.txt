@@ -1181,7 +1181,10 @@ Moved, kept:
   batch it fixed 3 maps (mp_maaloy_final, narvik, narvik_ru) and broke 6
   (MP_UO_France_1944, Riviera-Sands, mp_normandy, mp_pierrambo_hotel,
   peds_parkour, wolf_creek; all triangulation, compile with it off).
-  Switch it on for maps like narvik.
+  Switch it on for maps like narvik. test_custom_map.py (not --stock)
+  retries a map with it on after a bsp failure, after the exact plane
+  points retry: mp_maaloy_final compiles that way (narvik already through
+  the script's own face moves).
 - approximate_curves, thin rods: curves at most 2.5 units across in two
   directions are not fitted approximately (they stay terrain), like V2's
   poles before. La_Breche_v1.1's ladder rails (2 units, the rungs meeting

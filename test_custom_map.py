@@ -34,7 +34,8 @@ For each BSP in the .pk3 (maps/*.bsp, maps/mp/*.bsp) it:
      (if q3map fails with "triangulation failed", terrain patches at the reported polygon made
      only of triangles thinner than 0.3 units - invisible strips - are removed, and it retries)
      If the bsp step still fails, the map is decompiled and compiled again: with exact plane
-     points (exact_plane_points = 1) after the triangulation bug, then without the decompiler
+     points (exact_plane_points = 1) after the triangulation bug, then with brush faces moved
+     off the sky (separate_touching_faces = 1, off by default), then without the decompiler
      fixes, then with cell portals after MAX_WINDINGS_PER_CELL.
   3. writes custom_test/output/<pk3 name><suffix>.pk3 with every file of the original .pk3,
      unchanged and in the same folders, plus the recompiled map under its new name and the
@@ -287,7 +288,7 @@ DECOMPILER_FIXES = ('snap_terrain', 'weld_terrain', 'caulk_hidden_faces', 'drop_
 EXACT_POINTS_RETRY = re.compile(r'^(?!vis:).*(triangulation failed|Problem face|Degenerate triangle|TIMEOUT)')
 
 
-def decompile(bsp, folder, portals, fixes=True, exact_points=False, strays=True):
+def decompile(bsp, folder, portals, fixes=True, exact_points=False, strays=True, sky_faces=False):
     """bsp -> .map with bin/bsp_decompiler; returns the .map path"""
     os.makedirs(folder, exist_ok=True)
     shutil.copy(DECOMPILER, os.path.join(folder, 'bsp_decompiler'))
@@ -298,6 +299,8 @@ def decompile(bsp, folder, portals, fixes=True, exact_points=False, strays=True)
     for fix in DECOMPILER_FIXES:
         settings = re.sub(r'^%s\s*=\s*\d+' % fix, '%s = %d' % (fix, 1 if fixes else 0), settings, flags=re.M)
     settings = re.sub(r'^exact_plane_points\s*=\s*\d+', 'exact_plane_points = %d' % (1 if exact_points else 0), settings, flags=re.M)
+    if sky_faces:  # off by default in the decompiler (it breaks about twice the maps it fixes): a retry
+        settings = re.sub(r'^separate_touching_faces\s*=\s*\d+', 'separate_touching_faces = 1', settings, flags=re.M)
     open(os.path.join(folder, 'settings.lua'), 'w').write(settings)
     name = os.path.splitext(os.path.basename(bsp))[0]
     data = os.path.join(folder, 'data', name + '.map')
@@ -1359,6 +1362,16 @@ def test_pk3(custom, options, quiet=False, wine=True):
                     if 'failed' not in exact:
                         result = exact
                         result['exact_points'] = True
+                if not options.stock and 'failed' in result and EXACT_POINTS_RETRY.search(result['failed']):
+                    # narrow brush faces pressed against a sky face leave long thin holes q3map cannot
+                    # triangulate (narvik, mp_maaloy_final); the decompiler moves them apart only on
+                    # request (separate_touching_faces), as it breaks more maps than it fixes
+                    say('    failed in bsp: again with faces moved off the sky')
+                    map_file = decompile(os.path.join(original, member), os.path.join(logs, 'decompile'), portals, sky_faces=True)
+                    sky = compile_map(map_file, new.replace('.', '_'), logs, options, bsp_has_vis(os.path.join(original, member)))
+                    if 'failed' not in sky:
+                        result = sky
+                        result['sky_faces'] = True
                 if 'failed' in result and not options.stock:
                     # the decompiler fixes may be what breaks this map: once more without them
                     say('    failed: again without the decompiler fixes (%s)' % ', '.join(DECOMPILER_FIXES))
@@ -1393,6 +1406,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
                            (', ' + result['vis'] if result['vis'] != 'vis' else '') +
                            (', ONLY WITHOUT THE DECOMPILER FIXES (%s): a fix breaks this map' % ', '.join(DECOMPILER_FIXES) if result.get('no_fixes') else '') +
                            (', with exact plane points (it failed without)' if result.get('exact_points') else '') +
+                           (', with brush faces moved off the sky (separate_touching_faces; it failed without)' if result.get('sky_faces') else '') +
                            (', %d portals dropped by q3map (those doorways do not draw)' % result['dropped'] if portals and result['dropped'] else '') +
                            repair_summary(result) +
                            (', %d entities outside the sealed map kept from q3map and put back into the bsp' % result['strays'] if result.get('strays') else '')))
