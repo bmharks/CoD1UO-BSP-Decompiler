@@ -224,8 +224,8 @@ namespace
     // Moves a point of a plane by a few float steps to a position that is exact as a float and lies
     // on the plane (to about 1e-8 when two coordinates may move). Written with 4 decimals, or read as
     // floats by q3map, the points of a short face tilted its plane by more than q3map's normal
-    // epsilon (1e-5): coincident brushes then gave q3map planes that it did not merge, and slivers
-    // where they met (NN_LFMjump's glass panes, points 1.3 units apart). The point is then written
+    // epsilon (1e-7 in the UO q3map): coincident brushes then gave q3map planes that it did not merge,
+    // and slivers where they met (NN_LFMjump's glass panes, points 1.3 units apart). The point is then written
     // exactly. Whole-number coordinates are kept: there the point is a corner on the mapper's grid
     // planes, and two sloped planes through it must still meet on them (Old_City: moved 0.0027 off
     // x = 1704, two walls crossed beside the x = 1704 wall, a sliver q3map failed on).

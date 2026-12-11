@@ -1203,7 +1203,9 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
     vis_log = os.path.join(logs, 'vis.log' if block_grid else 'noblock_vis.log')
     vis = 'vis'
     if run_tool('q3map.exe', ['-vis'] + ([] if options.full_vis else ['-fast']) + ['-game', 'uo', dos_map], vis_log, timeout) != 0 or 'TIMEOUT' in open(vis_log, errors='replace').read():
-        if retry_grid and re.search(r'Leaf with too many (portals|faces)', open(vis_log, errors='replace').read()):
+        # only when the original has vis: without, the map is kept without vis below (like the original),
+        # and a failed grid retry must not take that away (cani: its grid bsp failed)
+        if retry_grid and original_vis and re.search(r'Leaf with too many (portals|faces)', open(vis_log, errors='replace').read()):
             print('    vis: a leaf with too many portals or faces: again with the 1024 unit block grid', flush=True)
             again = compile_map(map_file, new_name, logs, options, original_vis, True)
             if 'failed' in again:

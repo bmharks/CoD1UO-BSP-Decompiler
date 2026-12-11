@@ -157,7 +157,10 @@ Several problems in the generated .map, each one fatal for q3map:
 - Plane points that are not whole numbers were written with 4 decimals.
   On a short face (NN_LFMjump's window panes: points 1.3 units apart) that
   rounding tilted the plane by up to 1.5e-5, more than q3map's normal
-  epsilon (1e-5). So the ~10 coincident brushes of a pane (glass3 and
+  epsilon: 1e-7 in the UO q3map, which reads the points as 32-bit floats
+  (NORMAL_EPSILON, DIST_EPSILON 0.001 in src/q3map/map.c of
+  github.com/7894752/q3map-uo, a byte-identical source reconstruction; it
+  is built without DOUBLEVEC_T). So the ~10 coincident brushes of a pane (glass3 and
   common/blank, whose faces are too short for the shared points) gave q3map
   several planes it did not merge, and a 0.12 unit sliver where they met
   ("triangulation failed"). Found 2026-12-09. Now each such point is moved
@@ -1036,6 +1039,15 @@ Exact plane points (plane_exact_point, 2026-12-09/10):
   degenerate triangle, a hang) decompiles again with 1 and compiles again,
   before the retry without the decompiler fixes. The result line then says
   "with exact plane points".
+
+Decimals of plane points (2026-12-10): 4 (format_number), 5, or the
+nearest 32-bit float in the fewest decimals (what q3map reads), our
+decompiler on 20 maps (15 that needed q3map repairs, 5 that failed; the
+same q3map pipeline, no decompiler retries): 16 pass with each, the same
+16; repair rounds 160 / 150 / 163, the same on 17 maps (enigma's_return
+13 -> 5 with more decimals, mp_pierrambo_hotel 4 -> 16 with floats). No
+gain: the repairs come from the rounded terrain vertices, not from the
+plane points. 4 decimals stay. (thegoog's cod1bsp writes 5.)
 
 Shared plane points (shared_plane_points), with exact points everywhere,
 no repairs: russian_dojo, mp_stachanov, mp_pierrambo_hotel, dminus1_b4,
