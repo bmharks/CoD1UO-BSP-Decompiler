@@ -25,3 +25,13 @@ zz_oldbatch/
 codradiant-fix-1.0.zip
 codradiant-fix-1.0(1).zip
 codradiant-fix-master.zip
+# old Code::Blocks project files and their build output (the Makefile builds both versions)
+*.cbp
+*.layout
+*.depend
+BSP/lib/
+BSP/obj/
+*.a
+
+# Python's compiled cache
+__pycache__/
