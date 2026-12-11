@@ -1130,18 +1130,36 @@ Moved, kept:
   counts as the script's check on mark (7), brawl_ctf (2), Bitch (1). The
   BSP library reads the CoD1 visibility lump (28) for it. The script copies
   the commented blocks into its compiled BSP, so its test pk3s keep them.
-- terrain_from_collision, dense grids: a collision grid with more than 8
-  times the triangles of the draw surface it covers is written as its draw
-  triangles (the original compile drew flat terrain with a few). Brooklyn:
-  288 grids gave 44573 quads for 2762 drawn triangles (MAX_WINDINGS_PER_
-  CELL); 229 now fall back, it compiles. When the original is over 85 % of
-  q3map's MAX_MAP_DRAW_INDEXES (0x80000), only grids up to 2.5 times
-  (debrecen_d: 98 % full; any added triangle made it too large).
+- terrain_from_collision, dense grids: the original compile drew flat
+  terrain with a few triangles; its collision grids put them all back.
+  Brooklyn: 288 grids gave 44573 quads for 2762 drawn triangles (MAX_
+  WINDINGS_PER_CELL); debrecen_d's original is 98 % of MAX_MAP_DRAW_INDEXES.
+  When the original's triangles plus those the grids add are over a budget
+  (100000 with map_portals = 0, else 90 % of MAX_MAP_DRAW_INDEXES), the
+  grids adding the most are written as their draw triangles until the map
+  is within it. Both compile.
+  2026-12-11: first version fell back every grid 8 times finer than its
+  draw triangles (2.5 near the limit), on every map. That broke 9 maps of
+  the stock batch (germanwood, oasis_sd, Beaumont_day, Univermag,
+  candyshop_beta, mark, mp_container_run, mp_utahbeach_v1,
+  mto_kansas_jeeps): the draw triangles are the original's thin fans, and
+  q3map failed to triangulate them (germanwood, oasis_sd: inside them).
+  With the budget all 9 compile again; small maps keep their grids. Five
+  maps that had compiled only with the old fallback fail again
+  (mp_Mountains, ^1=^2SNOWY^1=, mp_vierville_ba, scc_treatment/_ru).
 - drop_sliver_patches: terrain patches whose triangles are all thinner than
   0.3 units, split along either diagonal, are not written.
 - drop_thin_strips: flat terrain patches whose triangles are all thinner
   than 1 unit are not written (the script removed these at problem
   polygons: tankers_field's fascia).
+  2026-12-11: in the stock batch it is needed by 15 of the gained maps
+  (Fort_War, Les_Ouillers, NEV_FirstOneV2, Outlaw_Bridge, TEXs_Battlefield,
+  fenneksfinal, mp_amfreville_pure/_ru, mp_chateau_sd, mp_nazibunker,
+  mp_uo_hogwarts, mp_vierville_ba, outlaws_sfrance, scc_treatment/_ru) and
+  breaks 10 (FU_TalibanHunter, St_Eugene, ZZZ103rdVille, da_land_gkm,
+  dieville, omaha-wat, xp_standoff_am/br/ru, zzzDrunksville). Kept: the
+  failures are chaotic (xp_standoff_am fails 250 units from any dropped
+  strip).
 - lift_flat_curves: a flat curve overlapping a coplanar flat curve is moved
   0.5 units to its front.
 - face_sample_sizes: the original's lightmap sample size is written on
@@ -1159,6 +1177,11 @@ Moved, kept:
   couldn't read"). A face is moved only if the original's tree has no void
   (cluster -1 without a brush) along any edge of its gap, probed every 8
   units half a unit out; those four compile now.
+  2026-12-11: OFF BY DEFAULT (separate_touching_faces = 0). In the stock
+  batch it fixed 3 maps (mp_maaloy_final, narvik, narvik_ru) and broke 6
+  (MP_UO_France_1944, Riviera-Sands, mp_normandy, mp_pierrambo_hotel,
+  peds_parkour, wolf_creek; all triangulation, compile with it off).
+  Switch it on for maps like narvik.
 - approximate_curves, thin rods: curves at most 2.5 units across in two
   directions are not fitted approximately (they stay terrain), like V2's
   poles before. La_Breche_v1.1's ladder rails (2 units, the rungs meeting

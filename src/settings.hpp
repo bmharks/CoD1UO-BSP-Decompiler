@@ -91,7 +91,7 @@ struct Settings
         drop_thin_strips(true),
         lift_flat_curves(true),
         face_sample_sizes(true),
-        separate_touching_faces(true)
+        separate_touching_faces(false)
     {
     }
 };

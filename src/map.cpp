@@ -31,10 +31,9 @@ namespace
                                           // face; on a face this thin it is a line for q3map (dminus1_b4: 0.16 failed)...
     const double SLIVER_FACE_GROWTH = 0.5; // ...if the brush grows by at most this without them
     const double DEGENERATE_GRID_TRIANGLE = 0.1; // a collision grid with a triangle thinner than this is not written (terrain_from_collision)
-    const double DENSE_GRID = 8.0; // a collision grid with this many times the triangles of the draw surface it covers is not written
-    const double DENSE_GRID_FULL = 2.5; // ...this many, when the original is close to q3map's draw index limit (FULL_DRAW_INDEXES)
     const unsigned int MAX_MAP_DRAW_INDEXES = 0x80000; // q3map (UO)
-    const double FULL_DRAW_INDEXES = 0.85; // of MAX_MAP_DRAW_INDEXES
+    const double GRID_BUDGET = 0.9 * MAX_MAP_DRAW_INDEXES / 3; // drawn triangles the terrain grids may bring the map to
+    const double GRID_BUDGET_ONE_CELL = 100000; // ...with map_portals = 0 (one cell: MAX_WINDINGS_PER_CELL seen from 97000)
     const unsigned int MAX_PATCH_SIZE = 16;    // max. rows / columns of a decompiled terrain patch (the original maps use up to 15)
     const unsigned int MIN_GRID_QUADS = 4;     // smaller quad grids are written as strips (fewer patches overall)
     const unsigned int CONTENTS_NONCOLLIDING = 4; // patch contents flag: drawn, but no collision surface
@@ -4914,15 +4913,15 @@ namespace
         std::vector<Grid> grids;
         std::unordered_map<unsigned int, std::vector<unsigned int> > soup_grids; // soup: the grids written with it
         CollisionLookup surface; // the triangles of the grids, to find the draw triangles they cover
-        unsigned int rejected;   // collision patches which are not whole grids, or not drawn (or dense)
-        unsigned int dense;      // of them: grids far finer than the draw surface (DENSE_GRID)
+        unsigned int rejected;   // collision patches which are not whole grids, or not drawn
+        unsigned int dense;      // grids written as their draw triangles, to keep the map within q3map's limits
 
         TerrainGridSet() :
-            rejected(0), dense(0), density(DENSE_GRID)
+            rejected(0), dense(0)
         {
         }
 
-        void build(BSP_Handle *bsp)
+        void build(BSP_Handle *bsp, bool portals)
         {
             if (!bsp->exists(PATCHCOLLISIONS) || !bsp->exists(PATCHCOLLISIONVERTICES) || !bsp->exists(PATCHCOLLISIONINDICES) ||
                 !bsp->exists(TRIANGLESOUPS) || !bsp->exists(DRAWVERTICES) || !bsp->exists(DRAWINDICES))
@@ -4930,13 +4929,6 @@ namespace
                 return;
             }
             index_draw_triangles(bsp);
-
-            // debrecen_d's original has 98 % of the draw indexes q3map allows: any terrain triangle
-            // added makes the recompiled map too large. Then only grids that add next to none
-            if (3.0 * bsp->size(DRAWINDICES) > FULL_DRAW_INDEXES * MAX_MAP_DRAW_INDEXES) // the lump holds triangles
-            {
-                density = DENSE_GRID_FULL;
-            }
 
             const PatchCollision *patches = bsp->array<PatchCollision>(PATCHCOLLISIONS);
             const PatchCollisionVertex *vertices = bsp->array<PatchCollisionVertex>(PATCHCOLLISIONVERTICES);
@@ -4976,6 +4968,49 @@ namespace
                     rejected++;
                 }
             }
+
+            // The original compile drew flat or gently curved terrain with far fewer triangles than its
+            // collision grid has (two for a whole flat grid); the grids put them all back. On a large
+            // map that is too much for q3map: Brooklyn got 32 times the triangles of its drawn terrain
+            // (MAX_WINDINGS_PER_CELL), debrecen_d's original already has 98 % of the draw indexes
+            // allowed (MAX_MAP_DRAW_INDEXES). The grids adding the most triangles are then written as
+            // their draw triangles, until the map is within the budget. Only then: the draw triangles
+            // are the original's thin fans, which q3map often fails to triangulate (germanwood and
+            // oasis_sd failed in them when every grid 8 times finer than its draw triangles fell back).
+            double total = bsp->size(DRAWINDICES); // the lump holds triangles
+            std::vector<size_t> order;
+            for (size_t g = 0; g < pending.size(); g++)
+            {
+                total += pending[g].extra;
+                order.push_back(g);
+            }
+            std::sort(order.begin(), order.end(), [this](size_t a, size_t b) { return pending[a].extra > pending[b].extra; });
+            double budget = portals ? GRID_BUDGET : GRID_BUDGET_ONE_CELL;
+            std::vector<bool> fallback(pending.size(), false);
+            for (size_t k = 0; k < order.size() && total > budget && pending[order[k]].extra > 0.0; k++)
+            {
+                fallback[order[k]] = true;
+                total -= pending[order[k]].extra;
+                dense++;
+            }
+            for (size_t g = 0; g < pending.size(); g++)
+            {
+                if (fallback[g])
+                {
+                    continue;
+                }
+                soup_grids[pending[g].soup].push_back(grids.size());
+                grids.push_back(pending[g].grid);
+                const std::vector<Position> &q = pending[g].quads;
+                for (size_t k = 0; k + 3 < q.size(); k += 4)
+                {
+                    surface.add(q[k], q[k + 1], q[k + 3], pending[g].grid.material_id);
+                    surface.add(q[k], q[k + 3], q[k + 2], pending[g].grid.material_id);
+                    surface.add(q[k], q[k + 1], q[k + 2], pending[g].grid.material_id);
+                    surface.add(q[k + 2], q[k + 1], q[k + 3], pending[g].grid.material_id);
+                }
+            }
+            pending.clear();
         }
 
     private:
@@ -5019,7 +5054,16 @@ namespace
         std::unordered_map<long long, std::vector<unsigned int> > cells;
         std::vector<unsigned int> large; // draw triangles spanning more than MAX_CELLS cells
         const DrawVertex1 *draw_vertices;
-        double density; // DENSE_GRID or DENSE_GRID_FULL
+
+        // a grid read, kept until all are known (see build)
+        struct Pending
+        {
+            Grid grid;
+            unsigned int soup;
+            std::vector<Position> quads; // 4 corners per quad: a b c d
+            double extra;                // triangles it adds to the original's
+        };
+        std::vector<Pending> pending;
 
         static long long cell(double value)
         {
@@ -5305,23 +5349,16 @@ namespace
                 return false;
             }
 
-            // the original compile drew flat or gently curved terrain with far fewer triangles than
-            // its collision grid has (two for a whole flat grid). The grid written instead puts all
-            // of them back into the map: Brooklyn got 32 times the triangles of its drawn terrain
-            // (q3map: MAX_WINDINGS_PER_CELL), debrecen_d MAX_MAP_DRAW_INDEXES. The draw triangles are
-            // written for such a grid; an undecimated grid has about 2 triangles per drawn one here
-            // (one draw triangle is found per vertex)
+            // the triangles the grid adds to the draw triangles it replaces (see build): one draw
+            // triangle is found per vertex, an undecimated grid has about 2 per vertex
             std::set<int> drawn;
             for (unsigned int i = 0; i < height; i++)
             {
                 drawn.insert(source[i].begin(), source[i].end());
             }
             drawn.erase(-1);
-            if (2.0 * (height - 1) * (width - 1) > density * drawn.size())
-            {
-                dense++;
-                return false;
-            }
+            double grid_triangles = 2.0 * (height - 1) * (width - 1);
+            double extra = std::max(0.0, grid_triangles - 2.0 * drawn.size());
             for (unsigned int i = 0; i < height; i++)
             {
                 for (unsigned int j = 0; j < width; j++)
@@ -5401,20 +5438,21 @@ namespace
                     votes = it->second;
                 }
             }
-            soup_grids[soup].push_back(grids.size());
-            grids.push_back(grid);
-
+            Pending kept;
+            kept.grid = grid;
+            kept.soup = soup;
+            kept.extra = extra;
             for (unsigned int i = 0; i + 1 < height; i++)
             {
                 for (unsigned int j = 0; j + 1 < width; j++)
                 {
-                    const Position &a = points[rows[i][j]], &b = points[rows[i][j + 1]], &c = points[rows[i + 1][j]], &d = points[rows[i + 1][j + 1]];
-                    surface.add(a, b, d, material_id);
-                    surface.add(a, d, c, material_id);
-                    surface.add(a, b, c, material_id);
-                    surface.add(c, b, d, material_id);
+                    kept.quads.push_back(points[rows[i][j]]);
+                    kept.quads.push_back(points[rows[i][j + 1]]);
+                    kept.quads.push_back(points[rows[i + 1][j]]);
+                    kept.quads.push_back(points[rows[i + 1][j + 1]]);
                 }
             }
+            pending.push_back(kept);
             return true;
         }
     };
@@ -7498,7 +7536,7 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     const TerrainGridSet *grid_set = NULL;
     if (settings.map_version == 1 && bsp->cod_version == 1 && settings.map_triangles && settings.terrain_from_collision)
     {
-        grids.build(bsp);
+        grids.build(bsp, settings.map_portals);
         grid_set = &grids;
     }
 
@@ -7924,10 +7962,10 @@ void map_brushes(BSP_Handle *bsp, FILE *output, const Settings &settings, unsign
     printf("    %u triangles written, %u skipped (part of a brush face)\n", triangles_written - triangles_covered, triangles_skipped);
     if (grid_set)
     {
-        printf("    %u terrain grids written from the patch collision lump (%u not whole grids or not drawn), %u draw triangles covered by them\n", (unsigned int) grids.grids.size(), grids.rejected - grids.dense, triangles_covered);
+        printf("    %u terrain grids written from the patch collision lump (%u not whole grids or not drawn), %u draw triangles covered by them\n", (unsigned int) grids.grids.size(), grids.rejected, triangles_covered);
         if (grids.dense)
         {
-            printf("    %u terrain grids much finer than the drawn terrain written as their draw triangles\n", grids.dense);
+            printf("    %u terrain grids written as their draw triangles, to keep the map within q3map's limits\n", grids.dense);
         }
     }
     if (sliver_patches_dropped)

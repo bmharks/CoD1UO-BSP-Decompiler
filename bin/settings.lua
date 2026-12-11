@@ -54,8 +54,9 @@ face_sample_sizes = 1	-- CoD1: 1 writes the lightmap sample size of the original
 						-- it lit clearly coarser than 16 units per texel; compiled with -samplesize 16 (the
 						-- default) large maps run out of lightmap space otherwise (Lightmap allocation failed,
 						-- MAX_MAP_LIGHTING)
-separate_touching_faces = 1	-- CoD1: 1 moves a thin brush's face that cuts a long thin hole into another
-						-- brush's face 0.25 units into its brush (q3map cannot triangulate the hole)
+separate_touching_faces = 0	-- CoD1: 1 moves a thin brush's face that cuts a long thin hole into another
+						-- brush's face 0.25 units into its brush (q3map cannot triangulate the hole).
+						-- Off by default: it fixes some maps and breaks about twice as many
 
 terrain_from_collision = 1	-- CoD1: 1 writes the colliding terrain as the original grids, stored exactly in the
 						-- patch collision lump (the drawn terrain is simplified, it gives many small patches)
