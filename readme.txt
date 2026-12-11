@@ -250,4 +250,5 @@ top of the Makefile for the packages needed.
   third_party\lua-5.1.5\   Lua, built into the Windows exe
   developerNotes.txt       how the decompiler works, test results, open issues
   changelog.txt            what changed in each release
+  tested_maps.txt          the 2003 custom maps the test results are from
   license.txt              license and credits
