@@ -8,6 +8,7 @@ build/
 *.o
 *.d
 bin/bsp_decompiler
+bin/*.exe
 
 # output of running the decompiler from bin/
 bin/data/
