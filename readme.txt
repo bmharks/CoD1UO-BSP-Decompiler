@@ -1,30 +1,17 @@
 BSP Decompiler 1.0
 ==================
 
-Turns compiled Call of Duty 1 and United Offensive maps (.bsp) back into
-Radiant map files (.map) that compile again.
-
-Written by CoDEmanX and Daevius (2011). This release adds the work needed to
+This is a fork of the original cod1 decompiler tools written by CoDEmanX and Daevius back in 2011. This release adds the work needed to
 compile decompiled Call of Duty 1 and United Offensive maps again with the
-stock UO mod tools (q3map, flare). See license.txt for the license and
-credits, and developerNotes.txt for how it works.
+stock UO mod tools (q3map, flare). Modified versions may be compatible, but this release targeted the stock tools.
+These tools take compiled Call of Duty 1 and United Offensive bsp maps back into
+Radiant .map files, tests what steps are required to recompile the map, and applies any necessary repairs. This
+workflow allows you check what needs to be done to a map, before you make the edits.
+Of 2003 different maps test (a little over half of all known maps in circulation), 98 % successfully decompiled and recompiled.
+Please note that conversion to map formats other than cod1/uo are not tested and unlikely to succeed in this build.
+All testing was done under Fedora Linux, windows binaries are provided, but untested at this point in time. Feedback is appreciated.
 
-Contents
-
-  1. What it does
-  2. Setup (once)
-  3. Decompiling a map
-  4. Compiling the map yourself
-  5. Many maps at once
-  6. The decompiler on its own (advanced)
-  7. What the decompiler tells you
-  8. Settings
-  9. Known limitations
- 10. Linux and building from source
- 11. Files
-
-
-1. What it does
+How it works
 ---------------
 
 Use decompile_and_test.py. It takes a map's .pk3 and:
@@ -32,7 +19,7 @@ Use decompile_and_test.py. It takes a map's .pk3 and:
 - decompiles each map in it into a .map, with the brushes, terrain, curves,
   entities and models of the original, and the brush textures aligned as in
   the original;
-- compiles that .map with the UO mod tools (q3map, vis, flare);
+- tests compiling that .map with the UO mod tools (q3map, vis, flare);
 - where q3map fails, repairs the .map at the spot q3map reports and compiles
   it again, and tries again with other decompiler settings if needed;
 - writes the .map that compiled, and a test .pk3 with the recompiled map
@@ -41,22 +28,8 @@ Use decompile_and_test.py. It takes a map's .pk3 and:
 - tells you at the end exactly how to compile the map yourself: which file,
   where to put it, and the commands and settings that worked.
 
-Of 2003 custom CoD1 / UO multiplayer maps tested, 98 % come out of the script
-compiling. The decompiler alone, without the script's repairs, gets about
-88 % (section 6).
 
-The script is called "decompile and test" because it checks every map by
-compiling it; that is also what makes its result reliable.
-
-Call of Duty 2 is not supported in this release. The original decompiler
-also read CoD2 BSPs and could write the .map in the CoD2, CoD4 or World at
-War format (map_version 2, 4, 5). That code is still included and has not
-been changed, but the code it shares with CoD1 has, and none of it has been
-tested since. It may work, or not; problems with it will not be fixed for
-this release.
-
-
-2. Setup (once)
+Setup Windows
 ---------------
 
 1. Install Python 3.8 or later (python.org; on Windows the installer adds the
@@ -68,16 +41,28 @@ this release.
                                                  and the msvc*.dll files
        custom_test\Call of Duty\uo\shadertypes\  the tools' shadertypes folder
 
-   The script compiles in this folder, so your game folder is never changed.
-   Its path should stay short: q3map crashes on long paths.
-
-3. The script needs the game's .pk3 files (textures, shaders, models). Either
-   give your game folder with --game each time (section 3), or copy the .pk3
+3. The script needs the game's .pk3 files. Either
+   give your game folder with --game each time, or copy the .pk3
    files of the game's main folder into paks\ and those of its uo folder into
-   paks\uo\.
+   paks\uo\. This includes localized paks, pak a/b, and the uomappack if desired.
 
-The script sets up everything else itself (settings.lua is not needed for
-it).
+Linux and building from source
+----------------------------------
+- On Fedora (or a similar recent distribution) install Lua 5.1 first:
+      sudo dnf install compat-lua-libs
+- Elsewhere, build it yourself with make: Debian and Ubuntu name the Lua 5.1
+  library differently (install liblua5.1-0-dev and zlib1g-dev, then make),
+  and the prebuilt binary needs glibc 2.38 or newer
+
+    make                     builds bin/bsp_decompiler (needs g++, zlib, Lua 5.1)
+    make windows             builds bin/BSP Decompiler.exe with MinGW-w64
+
+To run the decompiler on its own on Linux: bin/bsp_decompiler <file.bsp>;
+settings.lua and the data folder are next to the binary, as on Windows.
+
+To crosscompile for window, you need MINGW:
+Fedora: mingw64-gcc-c++ mingw64-zlib-static mingw64-winpthreads-static
+Lua 5.1.5 is built from third_party/lua-5.1.5
 
 
 3. Decompiling a map
@@ -126,7 +111,7 @@ custom_test\<pk3 name>\.
 -----------------------------
 
 Edit the .map from the script (custom_test\output\mp_name1.map) in Radiant
-as you like, then compile it with the steps the script printed. In short,
+as you like, then compile it with the steps the script in the decompiling step printed. In short,
 with the UO mod tools (uotools\bin):
 
     q3map -game uo -samplesize 16 <path>\mp_name1.map
@@ -171,7 +156,7 @@ Other notes:
   map_v1_11.
 
 
-5. Many maps at once
+Many maps at once (for developers, not map makers)
 --------------------
 
 decompile_and_test_batch.py runs decompile_and_test.py on every .pk3 in a
@@ -187,7 +172,7 @@ those. --jobs N sets how many maps run at once; the top of the script lists
 all options.
 
 
-6. The decompiler on its own (advanced)
+The decompiler on its own (also for developers and troubleshooting, not for map makers)
 ---------------------------------------
 
 The decompiler can also be run without the script. The .map is then as
@@ -217,7 +202,7 @@ Then compile it as in section 4, with q3map's default settings first (no
 -blocksize).
 
 
-7. What the decompiler tells you
+What the decompiler tells you
 --------------------------------
 
 Besides its progress, the decompiler prints hints about the original map
@@ -238,7 +223,7 @@ decompile\decompile.log):
   BSP; when you compile yourself, move them inside the map or leave them out.
 
 
-8. Settings
+Settings
 -----------
 
 bin\settings.lua holds the decompiler's settings, each with a comment. The
@@ -265,7 +250,7 @@ their plane; it is off by default, and the script tries it when a map fails
 with "triangulation failed".
 
 
-9. Known limitations
+Known limitations
 --------------------
 
 - Brush faces the original never drew (hidden or tool textures) get default
@@ -282,51 +267,5 @@ with "triangulation failed".
   brushes, and q3map adds them again from the model. This wastes some space
   but does not break the compile.
 - About 2 % of the tested maps do not compile even with the script's
-  repairs; the script says what to try (section 3).
-- The scripts' Windows support is new in this release and has not been
-  tested on Windows yet.
-
-
-10. Linux and building from source
-----------------------------------
-
-Everything runs on Linux too; the scripts run the mod tools under wine.
-
-    make                     builds bin/bsp_decompiler (needs g++, zlib, Lua 5.1)
-    make windows             builds bin/BSP Decompiler.exe with MinGW-w64
-
-To run the decompiler on its own on Linux: bin/bsp_decompiler <file.bsp>;
-settings.lua and the data folder are next to the binary, as on Windows. The
-Windows exe needs no DLLs. See the top of the Makefile for the packages
-needed.
-
-The Linux binary in the Linux release was built on Fedora, and unlike the
-Windows exe it uses the system's Lua 5.1 and zlib libraries:
-
-- On Fedora (or a similar recent distribution) install Lua 5.1 first:
-      sudo dnf install compat-lua-libs
-- Elsewhere, build it yourself with make: Debian and Ubuntu name the Lua 5.1
-  library differently (install liblua5.1-0-dev and zlib1g-dev, then make),
-  and the prebuilt binary needs glibc 2.38 or newer (not, for example,
-  Ubuntu 22.04).
-
-If bin/bsp_decompiler stops with "error while loading shared libraries",
-build it with make.
-
-
-11. Files
----------
-
-  decompile_and_test.py        decompiles, compiles and repairs the maps of a .pk3
-  decompile_and_test_batch.py  the same for a folder of .pk3 files
-  bin\BSP Decompiler.exe       the decompiler (Windows)
-  bin\settings.lua             its settings
-  bin\data\                    .map files of the decompiler on its own
-  bin\export.css               style sheet for the HTML export settings
-  custom_test\                 the scripts' work folder (mod tools, output, logs)
-  src\, BSP\                   source code
-  third_party\lua-5.1.5\       Lua, built into the Windows exe
-  developerNotes.txt           how the decompiler works, test results, open issues
-  changelog.txt                what changed in each release
-  tested_maps.txt              the 2003 custom maps the test results are from
-  license.txt                  license and credits
+  repairs; the script says what to try.
+- The scripts' Windows support was obligatory, but has not been tested
