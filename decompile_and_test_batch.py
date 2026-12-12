@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Test decompiling and recompiling every single multiplayer map in a folder of custom maps.
 
-usage: ./test_custom_maps_batch.py [folder] [options]      (folder: maps/ in this repo)
-       py test_custom_maps_batch.py [folder] [options]     (Windows)
+usage: ./decompile_and_test_batch.py [folder] [options]      (folder: maps/ in this repo)
+       py decompile_and_test_batch.py [folder] [options]     (Windows)
 
 Each .pk3 (or .zip) in the folder is checked first, and skipped, with the reason written to
 skipped.log, if it is:
@@ -15,7 +15,7 @@ skipped.log, if it is:
 A .zip that holds no maps itself but exactly one .pk3 is tested through that .pk3 (zips of
 several .pk3 files count as map packs).
 
-The others go through test_custom_map.py: decompile, q3map (bsp, vis), flare (with --light),
+The others go through decompile_and_test.py: decompile, q3map (bsp, vis), flare (with --light),
 and a <name>1.pk3 with every file of the original plus the recompiled map as <map>1.
 
 Results (in custom_test/batch/ unless --results is given):
@@ -44,16 +44,16 @@ options:
                      failed (TIMEOUT), with its files kept.
   --bsp-timeout M    minutes for one q3map bsp attempt (default 6). Longer is q3map hung in
                      its triangulation bug: the terrain is repaired and the map compiled
-                     again, up to 3 hangs (see test_custom_map.py).
+                     again, up to 3 hangs (see decompile_and_test.py).
   --no-limits        for tricky maps (e.g. with --retry-failed): no bsp limit of its own (the
                      bsp step gets --timeout too) and no limit on hangs. Raise --timeout with
                      it, e.g. --timeout 60.
   --light            light the maps with flare (much slower; off by default, so the
                      recompiled maps have no lightmaps)
-  --portals          rebuild cell portals (falls back to none per map, see test_custom_map.py)
+  --portals          rebuild cell portals (falls back to none per map, see decompile_and_test.py)
   --retry-failed     test the files in failed.log again
   --always-grid      q3map bsp with the block grid from the start (by default -blocksize 0
-                     first and the grid as a retry, see test_custom_map.py)
+                     first and the grid as a retry, see decompile_and_test.py)
   --stock            compile as a mapper would: stock q3map, once, no repairs or retries
   --decompiler PATH  another bsp_decompiler build than bin/bsp_decompiler (comparisons)
   --keep             keep the work files of maps that pass too
@@ -73,7 +73,7 @@ import zipfile
 
 sys.dont_write_bytecode = True  # no __pycache__ in the repo
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import test_custom_map as single  # noqa: E402
+import decompile_and_test as single  # noqa: E402
 
 BSP_VERSION = 59  # Call of Duty and United Offensive
 

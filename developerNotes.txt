@@ -505,7 +505,7 @@ Limitations
   others stay terrain patches, drawn the same but without the curve's LOD.
 - Visual-only brushes (not colliding, e.g. 5257 stair risers in training) are
   not in the brush lump at all; they come back as terrain patches.
-- Custom maps (tested with test_custom_map.py and test_custom_maps_batch.py):
+- Custom maps (tested with decompile_and_test.py and decompile_and_test_batch.py):
   of 2003 CoD1/UO MP maps (2138 files, 135 skipped as no CoD1 MP map), 1965
   recompile with the test script and its repairs (2026-12-10) and 1765 with
   a mapper's stock compile (--stock, 2026-12-10; see "Repairs moved from the
@@ -547,7 +547,7 @@ The decompiler fixes for custom maps (snap_terrain, weld_terrain,
 caulk_hidden_faces, drop_sliver_faces, terrain_from_collision,
 approximate_curves, drop_sliver_patches, drop_thin_strips,
 lift_flat_curves, face_sample_sizes in settings.lua; DECOMPILER_FIXES in
-test_custom_map.py) are on by default. When a map still fails, the test
+decompile_and_test.py) are on by default. When a map still fails, the test
 script decompiles it again with all of them off and compiles that; the
 result then says "ONLY WITHOUT THE DECOMPILER FIXES".
 seal_like_original (caulk brushes where the original was sealed without a
@@ -612,7 +612,7 @@ The test script also:
   decompiler fixes, and compiles each (see "Turning things on/off");
 - with --stock compiles as a mapper would instead: the block grid,
   -samplesize 16, once, no repairs or retries;
-- runs on Windows (py test_custom_map.py, Python 3.8 or later): the tools
+- runs on Windows (py decompile_and_test.py, Python 3.8 or later): the tools
   run directly instead of under wine, with junctions and hard links instead
   of symlinks (no administrator rights needed); --game reads the installed
   game's main and uo folders instead of paks/. Written 2026-12-11, not run
@@ -657,7 +657,7 @@ bring the idea, not its GPL code, into our decompiler.
 Future work (later, not for 1.0): a repair tool for mappers. The repairs
 that need q3map's report of where it fails (terrain lifts, brush face moves,
 strip and quad removal; see "Repairs moved from the test script into the
-decompiler") only run in test_custom_map.py, which decompiles a .pk3 itself
+decompiler") only run in decompile_and_test.py, which decompiles a .pk3 itself
 and packs a test .pk3 (it runs on Windows too since 2026-12-11). A tool
 that runs the mapper's own q3map on a decompiled .map they edited, reads
 its log and patches the .map the same way until it compiles, would bring
@@ -1010,7 +1010,7 @@ Turning things on/off
 
 What switching a fix, a repair or a q3map setting on or off did, measured
 (newest first). "No repairs" = bsp + vis -fast of the decompiled map alone
-(scratchpad chk.sh); "batch" = test_custom_maps_batch.py over all 2138 files
+(scratchpad chk.sh); "batch" = decompile_and_test_batch.py over all 2138 files
 (135 skipped, they hold no CoD1 map).
 
 Batch runs:
@@ -1062,7 +1062,7 @@ Exact plane points (plane_exact_point, 2026-12-09/10):
   settings.lua writes the corners with 4 decimals as before (Old_City's
   .map is then the same as the old build's, line for line); 1 places the
   points of sloped planes exactly (whole-number coordinates kept, all
-  sloped planes). test_custom_map.py decompiles with 0, and when bsp fails
+  sloped planes). decompile_and_test.py decompiles with 0, and when bsp fails
   with the triangulation bug (triangulation failed, a problem face, a
   degenerate triangle, a hang) decompiles again with 1 and compiles again,
   before the retry without the decompiler fixes. The result line then says
@@ -1102,8 +1102,8 @@ Repairs moved from the test script into the decompiler (2026-12-10/11)
 ----------------------------------------------------------------------
 
 Goal: a .map that compiles as a mapper compiles it (Radiant, stock q3map:
-the block grid, -samplesize 16, once, no repairs). test_custom_map.py
---stock measures that (test_custom_maps_batch.py --stock for a batch). The
+the block grid, -samplesize 16, once, no repairs). decompile_and_test.py
+--stock measures that (decompile_and_test_batch.py --stock for a batch). The
 stock baseline before these changes: 1736 of 2003, 87 % (the script with all
 its repairs and retries: 1965, 98 %). With them (b46a150): 1765, 88 %; 60
 maps gained, 31 lost, all on the triangulation. The losses came from three
@@ -1171,7 +1171,7 @@ Moved, kept:
   batch it fixed 3 maps (mp_maaloy_final, narvik, narvik_ru) and broke 6
   (MP_UO_France_1944, Riviera-Sands, mp_normandy, mp_pierrambo_hotel,
   peds_parkour, wolf_creek; all triangulation, compile with it off).
-  Switch it on for maps like narvik. test_custom_map.py (not --stock)
+  Switch it on for maps like narvik. decompile_and_test.py (not --stock)
   retries a map with it on after a bsp failure, after the exact plane
   points retry: mp_maaloy_final compiles that way (narvik already through
   the script's own face moves).

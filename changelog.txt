@@ -65,9 +65,13 @@ Builds
 
 Test scripts (new)
 
-- test_custom_map.py and test_custom_maps_batch.py decompile, compile,
+- decompile_and_test.py and decompile_and_test_batch.py decompile, compile,
   repair and pack custom maps for testing in the game. They run on Linux
   (with wine) and Windows (new in this release, not tested on Windows yet).
+- decompile_and_test.py keeps the .map that compiled and ends with the steps
+  to compile it yourself: where to put it, the q3map, vis and flare commands
+  that worked, and what else the map needs; for a map that failed, what to
+  try.
 
 Not supported
 

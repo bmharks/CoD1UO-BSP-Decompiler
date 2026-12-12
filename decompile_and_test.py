@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Decompile and recompile the maps of a custom .pk3 (one made by a mapper) for testing.
 
-usage: ./test_custom_map.py <custom.pk3> [options]          (Linux)
-       py test_custom_map.py <custom.pk3> [options]         (Windows)
+usage: ./decompile_and_test.py <custom.pk3> [options]          (Linux)
+       py decompile_and_test.py <custom.pk3> [options]         (Windows)
 
   --suffix S     appended to each map name (default 1): mp_custom -> mp_custom1
   --portals      rebuild the cell portals (map_portals = 1); a map that gets dropped
@@ -148,7 +148,7 @@ ITEMS = WORK  # work folders of the pk3s: <ITEMS>/<pk3 name>
 
 
 def use_job_folder(index):
-    """for running several tests at once (test_custom_maps_batch.py --jobs): this process gets
+    """for running several tests at once (decompile_and_test_batch.py --jobs): this process gets
     its own compiler game folder and work folders in custom_test/jobs/<index>; the tools,
     shadertypes and wine prefix are shared"""
     global GAME, GAME_LINK, DOS_GAME, DOS_FLARE_GAME, ITEMS
@@ -1260,13 +1260,13 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
         # the original has no vis either (released leaking or not vised): the same in game
         vis = 'no vis, like the original (vis failed: %s)' % q3map_reason(vis_log)
 
-    light = 'not lit'
+    light, flare_extra = 'not lit', None
     if not options.no_light:
         print('    flare...', flush=True)
         if run_tool('flare.exe', ['-extra', '-sundiffusesamples', '3', '-game', 'uo', flare_map], os.path.join(logs, 'flare.log'), 7200, DOS_FLARE_GAME + '\\uotools\\bin') == 0:
-            light = 'lit (flare -extra)'
+            light, flare_extra = 'lit (flare -extra)', True
         elif run_tool('flare.exe', ['-sundiffusesamples', '3', '-game', 'uo', flare_map], os.path.join(logs, 'flare_plain.log'), 7200, DOS_FLARE_GAME + '\\uotools\\bin') == 0:
-            light = 'lit (flare)'
+            light, flare_extra = 'lit (flare)', False
         else:
             light = 'flare failed, see logs'
     # the entities the decompiler commented out (collect_stray_entities) go into the finished bsp
@@ -1275,7 +1275,12 @@ def compile_map(map_file, new_name, logs, options, original_vis=True, block_grid
         entities = open(map_file + '.strays', encoding='latin-1').read()
         insert_entities(bsp, entities)
         strays = entities.count('{\n')
-    return {'fixes': fixes, 'strays': strays, 'bsp': bsp,'log': built, 'dropped': dropped, 'light': light, 'vis': vis, 'repaired': repaired, 'lifted': lifted, 'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0)}
+    # the .map as it compiled (with the repairs made above), for compiling it again by hand
+    # (recompile_steps); the working copy in maps/ is overwritten by the next attempt
+    compiled_map = os.path.join(logs, new_name + '.compiled.map')
+    shutil.copy(os.path.join(maps, new_name + '.map'), compiled_map)
+    return {'fixes': fixes, 'strays': strays, 'bsp': bsp,'log': built, 'dropped': dropped, 'light': light, 'vis': vis, 'repaired': repaired, 'lifted': lifted, 'sky_moved': state.get('sky_moved', 0), 'strip_removed': state.get('strip_removed', 0), 'curves_moved': state.get('curves_moved', 0),
+            'compiled_map': compiled_map, 'samplesize': samplesize, 'block_grid': block_grid, 'full_vis': options.full_vis, 'flare_extra': flare_extra}
 
 
 def game_index():
@@ -1420,6 +1425,7 @@ def test_pk3(custom, options, quiet=False, wine=True):
     setup(custom, options.extra, wine)
     shadertypes = install_shadertypes(original)
     built, results, failures = [], [], []
+    guides = []  # per map: how it went, for recompile_steps (the single map script prints them)
     say = (lambda text: None) if quiet else (lambda text: print(text, flush=True))
     try:
         for member in bsps:
@@ -1488,14 +1494,18 @@ def test_pk3(custom, options, quiet=False, wine=True):
                     raise
                 failures.append((name, 'decompile', str(e), logs))
                 results.append('%s: %s' % (name, e))
+                guides.append({'name': name, 'failed': 'decompile', 'reason': str(e), 'logs': logs})
                 continue
             if 'failed' in result:
                 tried = repair_summary(result)[2:]
                 reason = result['failed'] + ('; tried: ' + tried if tried else '')
                 failures.append((name, 'compile', reason, logs))
                 results.append('%s: q3map failed: %s (logs in %s)' % (name, reason, logs))
+                guides.append({'name': name, 'failed': 'compile', 'reason': result['failed'], 'log': result.get('log'), 'logs': logs,
+                               'map': map_file})
                 continue
             built.append((name, folder, result['bsp']))
+            guides.append({'name': name, 'new': new.replace('.', '_'), 'folder': folder, 'result': result, 'portals': portals})
             results.append('%s -> %s: compiled, portals %s, %s%s' % (name, new, 'on' if portals else 'off', result['light'],
                            (', ' + result['vis'] if result['vis'] != 'vis' else '') +
                            (', ONLY WITHOUT THE DECOMPILER FIXES (%s): a fix breaks this map' % ', '.join(DECOMPILER_FIXES) if result.get('no_fixes') else '') +
@@ -1515,7 +1525,102 @@ def test_pk3(custom, options, quiet=False, wine=True):
         files, notes = package(custom, built, options.suffix, output)
     if shadertypes:
         notes.append('shader types from the pk3 installed for q3map as world/: %s' % ', '.join(shadertypes))
-    return {'built': built, 'results': results, 'failures': failures, 'output': output, 'files': files, 'notes': notes, 'work': work}
+    if not quiet:
+        # the .map that compiled, next to the test pk3, for compiling it by hand (recompile_steps);
+        # not in batch runs (quiet), where they would fill the output folder
+        for guide in guides:
+            if 'result' in guide:
+                guide['map'] = os.path.join(options.output or os.path.join(WORK, 'output'), guide['new'] + '.map')
+                os.makedirs(os.path.dirname(guide['map']), exist_ok=True)
+                shutil.copy(guide['result']['compiled_map'], guide['map'])
+    return {'built': built, 'results': results, 'failures': failures, 'output': output, 'files': files, 'notes': notes, 'work': work,
+            'guides': guides, 'shadertypes': shadertypes}
+
+
+def recompile_steps(guide, options, shadertypes):
+    """what a mapper does to compile one tested map themselves, with what worked in the test (or,
+    for a map that failed, what to try): text lines for the end of the single map script"""
+    name = guide['name']
+    if guide.get('failed') == 'decompile':
+        return ['%s: the decompiler failed (%s). Its log: %s' % (name, guide['reason'], os.path.join(guide['logs'], 'decompile', 'decompile.log')),
+                '  Please report this map: the decompiler should not fail on a valid BSP.']
+    if guide.get('failed'):
+        reason = guide['reason']
+        lines = ['%s did not compile: %s' % (name, reason),
+                 '  The decompiled map: %s' % guide['map'],
+                 '  q3map\'s log: %s' % (guide.get('log') or guide['logs'])]
+        if re.search(r'MAX_WINDINGS_PER_CELL', reason) and not options.portals:
+            lines.append('  Try: run this script again with --portals (the map has too many surfaces for one cell).')
+        elif re.search(r'hung|TIMEOUT', reason):
+            lines.append('  Try: run this script again with --no-limits (q3map hung; given more time it sometimes finishes).')
+        elif re.search(r'triangulation|Problem face|Degenerate triangle|crashed', reason):
+            lines += ['  q3map\'s triangulation bug, which the repairs did not get past. The log names the points of',
+                      '  the polygon it failed on: open the decompiled map in Radiant, move or delete the small piece of',
+                      '  geometry there, and compile it as in readme.txt, section 3.']
+        elif re.search(r'leak|LoadPortals', reason):
+            lines += ['  The map leaks: q3map wrote a .lin file with the path of the leak in %s.' % os.path.join(GAME, 'uo', 'maps', 'test'),
+                      '  Load it in Radiant with the map (pointfile), close the gap, then compile it as in readme.txt,',
+                      '  section 3.']
+        elif re.search(r'MAX_MAP_LIGHTING|lightmap allocation', reason, re.I):
+            lines.append('  The lightmaps do not fit even at -samplesize 32: compile without lighting, or with a larger sample size.')
+        else:
+            lines.append('  See readme.txt, section 3, for what the common q3map errors mean.')
+        return lines
+
+    result, new = guide['result'], guide['new']
+    folder = guide['folder'].strip('/').replace('/', os.sep) or 'maps'
+    lines = ['%s compiled. To compile it yourself:' % name, '']
+    how = []
+    if result.get('exact_points'):
+        how.append('exact plane points')
+    if result.get('sky_faces'):
+        how.append('brush faces moved off the sky')
+    if result.get('no_fixes'):
+        how.append('the decompiler fixes off')
+    if guide['portals']:
+        how.append('cell portals rebuilt')
+    repairs = repair_summary(dict(result, fixes=''))[2:]
+    lines.append('  1. Use this map file: %s' % guide['map'])
+    if how or repairs:
+        lines.append('     It is the decompiled map%s%s, as it compiled.' % (' (decompiled with %s)' % ', '.join(how) if how else '',
+                                                                       '; with these repairs: ' + repairs if repairs else ''))
+    lines.append('     Put it into <game>%suo%s%s%s (<game>: the Call of Duty folder). Its file name is the map name: %s,'
+                 % (os.sep, os.sep, folder, os.sep, new))
+    lines.append('     next to the original. Renamed to %s.map it replaces the original map.' % name)
+    lines.append('  2. The map\'s own .pk3%s must be in the game\'s main or uo folder (textures, models).'
+                 % (' and %s' % ', '.join(os.path.basename(e) for e in options.extra) if options.extra else ''))
+    step = 3
+    if shadertypes:
+        lines.append('  %d. Copy these shader types from the shadertypes folder in the map\'s .pk3 into uo%sshadertypes%sworld%s'
+                     % (step, os.sep, os.sep, os.sep))
+        lines.append('     (as <name>.stype; q3map does not read them from the .pk3): %s' % ', '.join(shadertypes))
+        step += 1
+    path = '%s%s%s.map' % (folder, os.sep, new)
+    lines.append('  %d. Compile it with the mod tools (uotools%sbin), with the settings that worked here:' % (step, os.sep))
+    lines.append('       q3map -game uo -samplesize %d%s <game>%suo%s%s'
+                 % (result['samplesize'], '' if result['block_grid'] else ' -blocksize 0', os.sep, os.sep, path))
+    if result['vis'].startswith('no vis'):
+        lines.append('       (no vis: it fails on this map, and the original was released without vis as well)')
+    else:
+        lines.append('       q3map -vis%s -game uo <game>%suo%s%s' % ('' if result['full_vis'] else ' -fast', os.sep, os.sep, path))
+    if result['flare_extra'] is None:
+        lines.append('       flare -extra -sundiffusesamples 3 -game uo <game>%suo%s%s   (not tested here%s)'
+                     % (os.sep, os.sep, path, ': --no-light' if options.no_light else ': flare failed, see the logs'))
+    else:
+        lines.append('       flare%s -sundiffusesamples 3 -game uo <game>%suo%s%s' % (' -extra' if result['flare_extra'] else '', os.sep, os.sep, path))
+    lines.append('     (flare needs a folder named "game" in the path to the game folder: readme.txt, section 3)')
+    step += 1
+    if result.get('strays'):
+        lines.append('  %d. %d entities sat outside the sealed map in the original (added to its BSP after it was compiled).'
+                     % (step, result['strays']))
+        lines.append('     They are commented out in the map ("// entity outside the map"), else q3map would find a leak; the')
+        lines.append('     test .pk3 has them put back into the BSP. Move them inside the map, or leave them out.')
+        step += 1
+    if guide['portals'] and result.get('dropped'):
+        lines.append('  Note: q3map dropped %d cell portals; those doorways will not draw through.' % result['dropped'])
+    lines.append('  The map\'s other files (its .gsc script, .arena entry, levelshot, ...) are in the test .pk3 under the')
+    lines.append('  name %s; for the original name, use the original .pk3\'s.' % new)
+    return lines
 
 
 def default_options(**changes):
@@ -1554,17 +1659,27 @@ def main():
     print()
     for line in r['results']:
         print(line)
+    if r['built']:
+        print('\nwrote %s' % r['output'])
+        print('  all files of %s, plus:' % os.path.basename(options.pk3))
+        for path in r['files']:
+            print('    ' + path)
+        for note in r['notes']:
+            print('  note: ' + note)
+        print('\nTo try it in the game: put it in the game\'s main (CoD) or uo (United Offensive) folder and load it with')
+        for name, _, _ in r['built']:
+            print('  /devmap %s%s      (the original: /devmap %s)' % (name, options.suffix, name))
+
+    # what to do next, map by map: compile it yourself the way that worked, or what to try
+    print('\n' + '=' * 78)
+    print('Next steps')
+    print('=' * 78)
+    for guide in r['guides']:
+        print()
+        for line in recompile_steps(guide, options, r['shadertypes']):
+            print(line)
     if not r['built']:
         sys.exit(1)
-    print('\nwrote %s' % r['output'])
-    print('  all files of %s, plus:' % os.path.basename(options.pk3))
-    for path in r['files']:
-        print('    ' + path)
-    for note in r['notes']:
-        print('  note: ' + note)
-    print('\nPut it in the game\'s main (CoD) or uo (United Offensive) folder and load it with')
-    for name, _, _ in r['built']:
-        print('  /devmap %s%s      (the original: /devmap %s)' % (name, options.suffix, name))
 
 
 if __name__ == '__main__':
