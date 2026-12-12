@@ -300,6 +300,19 @@ settings.lua and the data folder are next to the binary, as on Windows. The
 Windows exe needs no DLLs. See the top of the Makefile for the packages
 needed.
 
+The Linux binary in the Linux release was built on Fedora, and unlike the
+Windows exe it uses the system's Lua 5.1 and zlib libraries:
+
+- On Fedora (or a similar recent distribution) install Lua 5.1 first:
+      sudo dnf install compat-lua-libs
+- Elsewhere, build it yourself with make: Debian and Ubuntu name the Lua 5.1
+  library differently (install liblua5.1-0-dev and zlib1g-dev, then make),
+  and the prebuilt binary needs glibc 2.38 or newer (not, for example,
+  Ubuntu 22.04).
+
+If bin/bsp_decompiler stops with "error while loading shared libraries",
+build it with make.
+
 
 11. Files
 ---------
