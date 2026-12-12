@@ -1,15 +1,15 @@
 BSP Decompiler 1.0
 ==================
 
-This is a fork of the original cod1 decompiler tools written by CoDEmanX and Daevius back in 2011. This release adds the work needed to
-compile decompiled Call of Duty 1 and United Offensive maps again with the
-stock UO mod tools (q3map, flare). Modified versions may be compatible, but this release targeted the stock tools.
-These tools take compiled Call of Duty 1 and United Offensive bsp maps back into
-Radiant .map files, tests what steps are required to recompile the map, and applies any necessary repairs. This
-workflow allows you check what needs to be done to a map, before you make the edits.
-Of 2003 different maps test (a little over half of all known maps in circulation), 98 % successfully decompiled and recompiled.
-Please note that conversion to map formats other than cod1/uo are not tested and unlikely to succeed in this build.
-All testing was done under Fedora Linux, windows binaries are provided, but untested at this point in time. Feedback is appreciated.
+This is a fork of the original cod1 decompiler tools written by CoDEmanX and Daevius back in 2011. This release adds the work needed to compile decompiled Call of Duty 1 and United Offensive maps again with the stock UO mod tools (q3map, flare). Originally mapmakers had to rely on map files being provided, hex edits, gsc inserts and other methods to modify maps. The original CoD BSP decompiler made it easier to copy and edit maps basically by giving you an outline to trace. This is because exact information stored in the map files was not preserved into the bsp files. This project makes improvements on that and also provides repairs for common issues, as well as edge cases caused by the mapmakers themselves.
+These tools take compiled Call of Duty 1 and United Offensive bsp maps back into Radiant .map files, tests what steps are required to recompile the map, and applies any necessary repairs. This workflow allows you check what needs to be done to a map (and if it can compile), before you spend the time making the edits.
+
+Of 2003 different maps tested (a little over half of all known maps still in circulation), 98.9 % successfully decompiled and recompiled. All testing was done under Fedora Linux, windows binaries are provided, but untested at this point in time. Feedback is appreciated. Modified versions of the mapmaking toolset may be compatible, but this release targeted compatibility with the stock tools. Please also note that conversion to map formats other than cod1/uo are not tested and unlikely to succeed in this build.
+
+I hope that you find this project useful and that many map fixes can come of this.
+It's an awesome community, and I'm overjoyed that it's still this strong after so many years.
+-BrokenMirror
+
 
 How it works
 ---------------
@@ -67,6 +67,8 @@ Lua 5.1.5 is built from third_party/lua-5.1.5
 
 3. Decompiling a map
 --------------------
+MAPMAKERS: DO NOT USE THE BATCH SCRIPT
+There are essential instructions in decompile_and_test.py so please ensure you are using the right one.
 
 Windows (in a command prompt, in the decompiler's folder):
 
